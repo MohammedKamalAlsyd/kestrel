@@ -3,7 +3,7 @@
   "architectures": ["KestrelForCausalLM"],
   "blueprint": "Kestrel-350M-Dense",
   "track": "track_a_dense",
-  "hf_repo_id": "MohammedKamalAlsyd/kestrel-350m-dense",
+  "hf_repo_id": "MohammedKamal23/kestrel-350m-dense",
   "description": "Track A primary dense baseline: lanky 30L/960d Transformer with 5:1 GQA, QK-Norm, Peri-RMSNorm, 3:1 RNoPE-SWA, Value Residuals, and SwiGLU (~347M total params).",
   "vocab_size": 50304,
   "bos_token_id": 50256,

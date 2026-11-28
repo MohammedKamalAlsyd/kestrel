@@ -3,7 +3,7 @@
   "architectures": ["KestrelForCausalLM"],
   "blueprint": "Kestrel-350M-Diff-mHC-ReLU2",
   "track": "track_a_frontier",
-  "hf_repo_id": "MohammedKamalAlsyd/kestrel-350m-diff-mhc-relu2",
+  "hf_repo_id": "MohammedKamal23/kestrel-350m-diff-mhc-relu2",
   "description": "4th research candidate (100% pure-PyTorch/FlashAttention): iso-param ~347M dense model combining Differential GQA (ICLR 2025 Oral, <5% BOS sink), 4-stream Manifold-Constrained Hyper-Connections (DeepSeek-V4 mHC), 4d ReLU^2 sparse FFN, 3:1 RNoPE-SWA, and t+2 MTP training head.",
   "vocab_size": 50304,
   "bos_token_id": 50256,

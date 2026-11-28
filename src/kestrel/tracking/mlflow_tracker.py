@@ -68,7 +68,7 @@ def configure_dagshub_tracking(dagshub_repo: str | None = None, token: str | Non
         )
         return None
 
-    owner, repo_name = repo.split("/", 1)
+    owner, repo_name = (part.strip() for part in repo.split("/", 1))
     username = (os.environ.get("MLFLOW_TRACKING_USERNAME") or os.environ.get("DAGSHUB_USERNAME") or owner).strip()
     os.environ["MLFLOW_TRACKING_USERNAME"] = username
     return f"https://dagshub.com/{owner}/{repo_name}.mlflow"

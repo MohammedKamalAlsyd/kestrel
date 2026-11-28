@@ -3,7 +3,7 @@
   "architectures": ["KestrelForCausalLM"],
   "blueprint": "Kestrel-350M-Hybrid-GDN-H1",
   "track": "track_b_hybrid",
-  "hf_repo_id": "MohammedKamalAlsyd/kestrel-350m-hybrid-gdn",
+  "hf_repo_id": "MohammedKamal23/kestrel-350m-hybrid-gdn",
   "description": "Track B sequence-mixer hybrid: Gated DeltaNet-H1 alternating 3:1 gated delta-rule recurrence layers with local Sliding-Window GQA layers (~347M total params).",
   "vocab_size": 50304,
   "bos_token_id": 50256,

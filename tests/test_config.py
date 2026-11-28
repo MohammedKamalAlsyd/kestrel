@@ -61,7 +61,7 @@ def test_load_model_config_and_metadata() -> None:
     meta = extract_model_metadata(raw)
     assert meta["blueprint"] == "Kestrel-350M-Dense"
     assert meta["track"] == "track_a_dense"
-    assert meta["hf_repo_id"] == "MohammedKamalAlsyd/kestrel-350m-dense"
+    assert meta["hf_repo_id"] == "MohammedKamal23/kestrel-350m-dense"
     assert "vocab_size" not in meta
 
     with pytest.raises(FileNotFoundError):
