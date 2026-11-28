@@ -67,7 +67,9 @@ class TrainConfig:
     track_capacity_metrics: bool = True
     plateau_delta_per_doubling: float = 0.02
     output_dir: str = "artifacts/checkpoints"
-    resume_from: str | None = None
+    resume_from: str | None = "auto"  # "auto" resumes latest matching local checkpoint; None starts from step 0
+    keep_last_checkpoints: int = 1  # Keep only latest N `step_*` checkpoints (+ `best/`); 0 disables pruning
+    cleanup_checkpoints_after_hub_push: bool = True  # Delete local checkpoints after successful HF Hub push
     seed: int = 42
     tracking: TrackingConfig = field(default_factory=TrackingConfig)
 

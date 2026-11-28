@@ -106,6 +106,108 @@ def load_checkpoint(
     )
 
 
+def _clean_tag(text: str) -> str:
+    cleaned = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in text.strip())
+    return cleaned.strip("_.")
+
+
+def _matches_blueprint(run_dir_name: str, blueprint: str | None, track: str | None = None) -> bool:
+    """Return True if a checkpoint run folder belongs to `(blueprint, track)`."""
+    low = run_dir_name.lower()
+    bp = _clean_tag(blueprint).lower() if blueprint else ""
+    tr = _clean_tag(track).lower() if track else ""
+    if bp and tr:
+        return low.endswith(f"_{bp}_{tr}") or (bp in low and tr in low)
+    if bp:
+        return bp in low
+    if tr:
+        return tr in low
+    return True
+
+
+def _is_valid_checkpoint_dir(ckpt_dir: Path) -> bool:
+    """Return True if `ckpt_dir` contains a complete `training_state.pt` and model weights."""
+    if not (ckpt_dir / "training_state.pt").is_file():
+        return False
+    hf_dir = ckpt_dir / "hf_checkpoint"
+    has_hf = any(
+        (hf_dir / fname).is_file()
+        for fname in ("model.safetensors", "model.safetensors.index.json", "pytorch_model.bin")
+    )
+    return has_hf or (ckpt_dir / "model.pt").is_file()
+
+
+def _dir_size_bytes(path: Path) -> int:
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def find_latest_checkpoint(
+    output_dir: str | Path,
+    *,
+    blueprint: str | None = None,
+    track: str | None = None,
+) -> Path | None:
+    """Find the most recently completed checkpoint directory for `(blueprint, track)` under `output_dir`."""
+    root = Path(output_dir)
+    if not root.is_dir():
+        return None
+
+    candidates: list[tuple[float, Path]] = []
+    for run_dir in root.iterdir():
+        if not run_dir.is_dir() or not _matches_blueprint(run_dir.name, blueprint, track):
+            continue
+        for sub in run_dir.iterdir():
+            if sub.is_dir() and _is_valid_checkpoint_dir(sub):
+                candidates.append(((sub / "training_state.pt").stat().st_mtime, sub))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def prune_step_checkpoints(ckpt_root: str | Path, *, keep_last: int = 1) -> list[Path]:
+    """Delete older `step_*` checkpoint directories inside `ckpt_root`, preserving `best/` and `keep_last` latest."""
+    if keep_last <= 0:
+        return []
+    root = Path(ckpt_root)
+    if not root.is_dir():
+        return []
+
+    step_dirs = sorted(
+        p for p in root.iterdir() if p.is_dir() and p.name.startswith("step_") and _is_valid_checkpoint_dir(p)
+    )
+    removed: list[Path] = []
+    for old in step_dirs[:-keep_last]:
+        shutil.rmtree(old, ignore_errors=True)
+        removed.append(old)
+    return removed
+
+
+def cleanup_blueprint_checkpoints(
+    output_dir: str | Path,
+    *,
+    blueprint: str,
+    track: str | None = None,
+) -> tuple[int, int]:
+    """Remove local checkpoint run directories for a published `(blueprint, track)`.
+
+    Returns `(removed_dirs, bytes_freed)`. Never touches directories for other blueprints.
+    """
+    root = Path(output_dir)
+    if not root.is_dir() or not blueprint:
+        return 0, 0
+
+    removed = 0
+    freed = 0
+    for run_dir in list(root.iterdir()):
+        if run_dir.is_dir() and _matches_blueprint(run_dir.name, blueprint, track):
+            freed += _dir_size_bytes(run_dir)
+            shutil.rmtree(run_dir, ignore_errors=True)
+            removed += 1
+    return removed, freed
+
+
 def push_checkpoint_to_hub(
     model: nn.Module,
     repo_id: str,

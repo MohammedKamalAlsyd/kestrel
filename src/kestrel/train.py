@@ -58,9 +58,12 @@ from kestrel.utils.data import get_gpt2_tokenizer
 from kestrel.utils.train import (
     apply_lr_schedule,
     build_optimizers,
+    cleanup_blueprint_checkpoints,
     cleanup_distributed,
     compute_lr_multiplier,
+    find_latest_checkpoint,
     load_checkpoint,
+    prune_step_checkpoints,
     save_checkpoint,
     setup_runtime,
     unwrap_model,
@@ -407,10 +410,31 @@ def _train_inner(cfg: TrainConfig, runtime: Any, model: nn.Module | None = None)
     if world_size > 1:
         model = DDP(model, device_ids=[local_rank] if device.type == "cuda" else None)
 
+    # Tracking config: rank 0 only, inheriting hf_repo_id / blueprint / track from the model JSON
+    tcfg = TrackingConfig(**asdict(cfg.tracking))
+    tcfg.enabled = cfg.tracking.enabled and is_main
+    tcfg.hf_repo_id = tcfg.hf_repo_id or model_cfg.get("hf_repo_id")
+    if tcfg.blueprint == "custom" and isinstance(model_cfg.get("blueprint"), str):
+        tcfg.blueprint = model_cfg["blueprint"]
+    if isinstance(model_cfg.get("track"), str):
+        tcfg.track = model_cfg["track"]
+
     optimizers = build_optimizers(model, cfg)
+    resume_path: Path | None = None
+    if cfg.resume_from:
+        if str(cfg.resume_from).strip().lower() == "auto":
+            resume_path = find_latest_checkpoint(cfg.output_dir, blueprint=tcfg.blueprint, track=tcfg.track)
+        else:
+            resume_path = Path(cfg.resume_from)
+
     start_step, tokens_seen, best_val_loss = (
-        load_checkpoint(cfg.resume_from, model, optimizers, scaler, device) if cfg.resume_from else (0, 0, float("inf"))
+        load_checkpoint(resume_path, model, optimizers, scaler, device) if resume_path is not None else (0, 0, float("inf"))
     )
+    if is_main and resume_path is not None:
+        print(
+            f"[kestrel.train] Resumed from {resume_path} "
+            f"(step={start_step}, tokens={tokens_seen:,}, best_val={best_val_loss:.4f})"
+        )
 
     # Data: async prefetched training stream + fixed held-out validation batches
     raw_train_iter = stream_packed_batches(cfg, rank=rank, world_size=world_size)
@@ -425,20 +449,12 @@ def _train_inner(cfg: TrainConfig, runtime: Any, model: nn.Module | None = None)
     plateau_tracker = PlateauTracker(plateau_delta_per_doubling=cfg.plateau_delta_per_doubling)
     grad_monitor = GradientHealthMonitor(model, optimizers) if (is_main and cfg.track_capacity_metrics) else None
 
-    # Tracking config: rank 0 only, inheriting hf_repo_id / blueprint / track from the model JSON
-    tcfg = TrackingConfig(**asdict(cfg.tracking))
-    tcfg.enabled = cfg.tracking.enabled and is_main
-    tcfg.hf_repo_id = tcfg.hf_repo_id or model_cfg.get("hf_repo_id")
-    if tcfg.blueprint == "custom" and isinstance(model_cfg.get("blueprint"), str):
-        tcfg.blueprint = model_cfg["blueprint"]
-    if isinstance(model_cfg.get("track"), str):
-        tcfg.track = model_cfg["track"]
-
     tokens_per_step = cfg.micro_batch_size * cfg.seq_len * cfg.grad_accum_steps * world_size
     t_start = time.perf_counter()
     final_train_loss, best_val_ppl = float("nan"), float("nan")
     throughputs: list[float] = []
-    last_hf_dir: Path | None = None
+    resumed_hf_dir = (resume_path / "hf_checkpoint") if resume_path is not None else None
+    last_hf_dir: Path | None = resumed_hf_dir if (resumed_hf_dir is not None and resumed_hf_dir.is_dir()) else None
 
     with KestrelMLflowTracker(tcfg) as tracker:
         train_cfg = cfg.to_dict()
@@ -554,6 +570,8 @@ def _train_inner(cfg: TrainConfig, runtime: Any, model: nn.Module | None = None)
 
             if is_main and cfg.save_interval > 0 and (step % cfg.save_interval == 0 or step == cfg.max_steps):
                 last_hf_dir = save(f"step_{step:07d}")
+                if cfg.keep_last_checkpoints > 0:
+                    prune_step_checkpoints(ckpt_root, keep_last=cfg.keep_last_checkpoints)
 
         # Finish: optional MLflow weights, HF Hub push, and GitHub run snapshot
         wall = time.perf_counter() - t_start
@@ -585,6 +603,15 @@ def _train_inner(cfg: TrainConfig, runtime: Any, model: nn.Module | None = None)
             print(f"[kestrel.train] Finished run {tracker.run_name} (MLflow run_id={tracker.run_id})")
             if hub_info:
                 print(f"[kestrel.train] Pushed HF Hub checkpoint  : {hub_info['repo_url']} ({hub_info['commit_sha'][:8]})")
+                if cfg.cleanup_checkpoints_after_hub_push:
+                    removed, freed = cleanup_blueprint_checkpoints(
+                        cfg.output_dir, blueprint=tcfg.blueprint, track=tcfg.track
+                    )
+                    if removed:
+                        print(
+                            f"[kestrel.train] Cleaned {removed} local checkpoint run(s) for "
+                            f"{tcfg.blueprint} ({freed / 1024**3:.2f} GiB freed)"
+                        )
             if snapshot_dir:
                 print(f"[kestrel.train] GitHub snapshot exported to: {snapshot_dir}")
 

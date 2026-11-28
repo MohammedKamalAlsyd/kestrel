@@ -2,7 +2,10 @@
 
 from kestrel.utils.train import checkpoint, device, distributed, optim, precision, runtime, seed
 from kestrel.utils.train.checkpoint import (
+    cleanup_blueprint_checkpoints,
+    find_latest_checkpoint,
     load_checkpoint,
+    prune_step_checkpoints,
     push_checkpoint_to_hub,
     save_checkpoint,
     unwrap_model,
@@ -42,11 +45,13 @@ __all__ = [
     "apply_lr_schedule",
     "build_optimizers",
     "checkpoint",
+    "cleanup_blueprint_checkpoints",
     "cleanup_distributed",
     "compute_lr_multiplier",
     "configure_device_backends",
     "device",
     "distributed",
+    "find_latest_checkpoint",
     "get_device_info",
     "get_dtype",
     "is_bf16_supported",
@@ -58,6 +63,7 @@ __all__ = [
     "make_grad_scaler",
     "optim",
     "precision",
+    "prune_step_checkpoints",
     "push_checkpoint_to_hub",
     "resolve_device",
     "resolve_dtype",

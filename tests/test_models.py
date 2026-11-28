@@ -16,7 +16,14 @@ from kestrel.models import (
     KestrelModelBuilder,
 )
 from kestrel.train import _post_step_hooks, build_model_from_config, compute_unified_loss
-from kestrel.utils.train import build_optimizers, load_checkpoint, save_checkpoint
+from kestrel.utils.train import (
+    build_optimizers,
+    cleanup_blueprint_checkpoints,
+    find_latest_checkpoint,
+    load_checkpoint,
+    prune_step_checkpoints,
+    save_checkpoint,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -124,6 +131,61 @@ def test_hf_auto_registration_and_checkpoint_roundtrip(tmp_path: Path) -> None:
     step, tokens_seen, best_val = load_checkpoint(ckpt_dir, fresh, fresh_opts, None, torch.device("cpu"))
     assert (step, tokens_seen) == (12, 1024)
     assert best_val == pytest.approx(3.21)
+
+
+def test_checkpoint_auto_resume_prune_and_published_cleanup(tmp_path: Path) -> None:
+    """Verify auto-resume lookup, step pruning, and per-blueprint published checkpoint cleanup."""
+    import os
+
+    model = _make_tiny_from_blueprint("dense")
+    cfg = TrainConfig(optimizer_type="adamw")
+    opts = build_optimizers(model, cfg)
+
+    dense_run = tmp_path / "20261128_040444_Kestrel-350M-Dense_track_a_dense"
+    gdn_run = tmp_path / "20261128_154942_Kestrel-350M-Hybrid-GDN-H1_track_b_hybrid"
+
+    for tag, st, mtime in (("step_0000100", 100, 1000.0), ("step_0000250", 250, 2000.0), ("best", 300, 3000.0)):
+        save_checkpoint(
+            dense_run / tag,
+            model,
+            opts,
+            None,
+            step=st,
+            tokens_seen=st * 128,
+            best_val_loss=4.0,
+            model_config=model.config.to_dict(),
+            train_config=cfg.to_dict(),
+        )
+        os.utime(dense_run / tag / "training_state.pt", (mtime, mtime))
+
+    # Incomplete checkpoint directory (missing training_state.pt) must be ignored
+    (dense_run / "step_0000400" / "hf_checkpoint").mkdir(parents=True)
+
+    # Unrelated blueprint run must never be matched or deleted when cleaning Dense
+    save_checkpoint(
+        gdn_run / "best",
+        model,
+        opts,
+        None,
+        step=50,
+        tokens_seen=6400,
+        best_val_loss=5.0,
+        model_config=model.config.to_dict(),
+        train_config=cfg.to_dict(),
+    )
+
+    latest = find_latest_checkpoint(tmp_path, blueprint="Kestrel-350M-Dense", track="track_a_dense")
+    assert latest == dense_run / "best"
+
+    pruned = prune_step_checkpoints(dense_run, keep_last=1)
+    assert [p.name for p in pruned] == ["step_0000100"]
+    assert (dense_run / "step_0000250").is_dir() and (dense_run / "best").is_dir()
+
+    removed, freed = cleanup_blueprint_checkpoints(tmp_path, blueprint="Kestrel-350M-Dense", track="track_a_dense")
+    assert removed == 1 and freed > 0
+    assert not dense_run.exists()
+    assert (gdn_run / "best").is_dir()
+    assert find_latest_checkpoint(tmp_path, blueprint="Kestrel-350M-Dense", track="track_a_dense") is None
 
 
 def test_full_configs_build_and_parameter_counts() -> None:
