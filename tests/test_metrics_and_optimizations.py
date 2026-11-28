@@ -20,7 +20,11 @@ from kestrel.metrics import (
     stratified_token_losses,
 )
 from kestrel.models import BLUEPRINT_CONFIGS, KestrelModelBuilder
-from kestrel.models.attention.gated_deltanet import _delta_rule_chunkwise, _delta_rule_recurrent
+from kestrel.models.attention.gated_deltanet import (
+    _DocIsolatedConv1dFn,
+    _delta_rule_chunkwise,
+    _delta_rule_recurrent,
+)
 from kestrel.train import compute_unified_loss, prefetch_batches
 from kestrel.utils.train import build_optimizers
 
@@ -30,20 +34,52 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_chunkwise_deltanet_matches_exact_recurrence() -> None:
     """Verify WY-representation chunkwise parallel GatedDeltaNet matches token-by-token recurrence."""
     torch.manual_seed(0)
-    b, t, h, d = 2, 48, 4, 16
+    b, t, h, d = 2, 160, 4, 16
     q = torch.nn.functional.normalize(torch.randn(b, t, h, d), dim=-1)
     k = torch.nn.functional.normalize(torch.randn(b, t, h, d), dim=-1)
     v = torch.randn(b, t, h, d)
-    alpha = torch.sigmoid(torch.randn(b, t, h))
+    # Include low-alpha regime (`a_bias=-2.0`) to stress-test cross-doc segmented exp stability
+    alpha = torch.sigmoid(torch.randn(b, t, h) - 2.0)
     beta = torch.sigmoid(torch.randn(b, t, h))
-    docs = torch.cat([torch.zeros(b, 20, dtype=torch.long), torch.ones(b, 28, dtype=torch.long)], dim=1)
+    docs = torch.cat(
+        [
+            torch.zeros(b, 55, dtype=torch.long),
+            torch.ones(b, 60, dtype=torch.long),
+            torch.full((b, 45), 2, dtype=torch.long),
+        ],
+        dim=1,
+    )
 
     s0 = torch.zeros(b, h, d, d)
     out_rec, st_rec = _delta_rule_recurrent(q, k, v, alpha, beta, s0.clone(), document_ids=docs)
-    out_chk, st_chk = _delta_rule_chunkwise(q, k, v, alpha, beta, s0.clone(), document_ids=docs, chunk_size=16)
+    for cs in (16, 64, 128):
+        out_chk, st_chk = _delta_rule_chunkwise(q, k, v, alpha, beta, s0.clone(), document_ids=docs, chunk_size=cs)
+        assert torch.isfinite(out_chk).all() and torch.isfinite(st_chk).all()
+        assert torch.allclose(out_rec, out_chk, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(st_rec, st_chk, atol=1e-4, rtol=1e-4)
 
-    assert torch.allclose(out_rec, out_chk, atol=1e-4, rtol=1e-4)
-    assert torch.allclose(st_rec, st_chk, atol=1e-4, rtol=1e-4)
+    # Verify custom doc-isolated depthwise conv1d forward/backward parity and exact 0.0 cross-doc grad
+    x1 = torch.randn(2, 24, 32, requires_grad=True)
+    w1 = torch.randn(24, 1, 4, requires_grad=True)
+    b1 = torch.randn(24, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    w2 = w1.detach().clone().requires_grad_(True)
+    b2 = b1.detach().clone().requires_grad_(True)
+    d32 = torch.cat([torch.zeros(2, 14, dtype=torch.long), torch.ones(2, 18, dtype=torch.long)], dim=1)
+    ws = w1.squeeze(1)
+    ref = x1 * ws[:, -1].view(1, -1, 1)
+    for lag in range(1, 4):
+        same = (d32[:, lag:] == d32[:, :-lag]).to(x1.dtype).unsqueeze(1)
+        ref = ref + torch.nn.functional.pad(x1[:, :, :-lag] * same, (lag, 0)) * ws[:, 3 - lag].view(1, -1, 1)
+    ref = ref + b1.view(1, -1, 1)
+    got = _DocIsolatedConv1dFn.apply(x2, w2, b2, d32)
+    g = torch.randn_like(ref)
+    (ref * g).sum().backward()
+    (got * g).sum().backward()
+    assert torch.allclose(ref, got, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w1.grad, w2.grad, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(b1.grad, b2.grad, atol=1e-4, rtol=1e-4)
 
 
 def test_chunked_loss_matches_full_logits_loss_and_grads() -> None:

@@ -20,6 +20,9 @@ def apply_rotary_pos_emb(
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply precomputed `(cos, sin)` rotary embeddings to `(q, k)` of shape `(B, H, T, D)`."""
+    if cos.dtype != q.dtype:
+        cos = cos.to(q.dtype)
+        sin = sin.to(q.dtype)
     cos = cos.unsqueeze(1)  # (B or 1, 1, T, D)
     sin = sin.unsqueeze(1)
     q_rot = (q * cos) + (rotate_half(q) * sin)

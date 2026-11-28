@@ -107,12 +107,17 @@ class KestrelModel(KestrelPreTrainedModel):
             position_ids = torch.arange(past_len, past_len + seq_len, device=device).unsqueeze(0).expand(bsz, -1)
 
         hidden_states = self.embed_tokens(input_ids)
-        cos, sin = self.rotary_emb(seq_len, device=device, dtype=hidden_states.dtype, position_ids=position_ids)
+        compute_dtype = (
+            torch.get_autocast_dtype(device.type)
+            if device.type in ("cuda", "cpu") and torch.is_autocast_enabled(device.type)
+            else hidden_states.dtype
+        )
+        cos, sin = self.rotary_emb(seq_len, device=device, dtype=compute_dtype, position_ids=position_ids)
 
         if self.use_mhc:
             hidden_states = ManifoldHyperConnection.expand(hidden_states, self.config.mhc_num_streams)
 
-        # Precompute shared attention masks ONCE per microbatch (instead of 30x per layer)
+        # Precompute shared attention masks ONCE per microbatch in compute_dtype for fused SDPA
         shared_masks: dict[int | None, torch.Tensor | None] = {}
         use_shared_masks = past_key_values is None
         if use_shared_masks:
@@ -131,7 +136,7 @@ class KestrelModel(KestrelPreTrainedModel):
                     document_ids=document_ids,
                     attention_mask=attention_mask,
                     device=device,
-                    dtype=hidden_states.dtype,
+                    dtype=compute_dtype,
                 )
 
         v_first: torch.Tensor | None = None

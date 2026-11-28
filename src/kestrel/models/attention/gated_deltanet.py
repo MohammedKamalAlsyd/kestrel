@@ -1,4 +1,4 @@
-"""Gated DeltaNet linear-time sequence mixer with WY chunkwise parallelization and doc-boundary isolation."""
+"""Gated DeltaNet linear-time sequence mixer with sync-free batched WY chunkwise parallelization."""
 
 from __future__ import annotations
 
@@ -15,6 +15,60 @@ except ImportError:
     _fla_chunk_gdn = None
 
 
+class _DocIsolatedConv1dFn(torch.autograd.Function):
+    """Exact document-isolated causal depthwise Conv1d with minimal activation memory.
+
+    Avoids saving per-lag padded intermediate tensors in autograd (~200 MB/layer savings
+    at `B=2, T=2048, C=3072`) while guaranteeing exact `0.0` cross-document gradients.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        document_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        k_size = weight.shape[-1]
+        w = weight.squeeze(1).to(x.dtype)  # (C, K)
+        out = x * w[:, -1].view(1, -1, 1)
+        for lag in range(1, k_size):
+            same = (document_ids[:, lag:] == document_ids[:, :-lag]).to(x.dtype).unsqueeze(1)
+            term = x[:, :, :-lag] * same
+            term.mul_(w[:, k_size - 1 - lag].view(1, -1, 1))
+            out[:, :, lag:].add_(term)
+        if bias is not None:
+            out.add_(bias.to(x.dtype).view(1, -1, 1))
+        ctx.save_for_backward(x, weight, document_ids)
+        ctx.has_bias = bias is not None
+        return out
+
+    @staticmethod
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx,
+        grad_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, None]:
+        x, weight, document_ids = ctx.saved_tensors
+        k_size = weight.shape[-1]
+        w = weight.squeeze(1).to(grad_out.dtype)
+        grad_x = grad_out * w[:, -1].view(1, -1, 1)
+
+        grad_w_cols: list[torch.Tensor] = [torch.empty(0)] * k_size
+        grad_w_cols[-1] = (grad_out * x).sum(dim=(0, 2), dtype=torch.float32)
+
+        for lag in range(1, k_size):
+            same = (document_ids[:, lag:] == document_ids[:, :-lag]).to(grad_out.dtype).unsqueeze(1)
+            go_m = grad_out[:, :, lag:] * same
+            grad_w_cols[k_size - 1 - lag] = (go_m * x[:, :, :-lag]).sum(dim=(0, 2), dtype=torch.float32)
+            go_m.mul_(w[:, k_size - 1 - lag].view(1, -1, 1))
+            grad_x[:, :, :-lag].add_(go_m)
+
+        grad_w = torch.stack(grad_w_cols, dim=-1).unsqueeze(1).to(weight.dtype)
+        grad_b = grad_out.sum(dim=(0, 2), dtype=torch.float32).to(weight.dtype) if ctx.has_bias else None
+        return grad_x.to(x.dtype), grad_w, grad_b, None
+
+
 def _delta_rule_recurrent(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -24,28 +78,31 @@ def _delta_rule_recurrent(
     state: torch.Tensor,
     document_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact token-by-token Gated DeltaNet recurrence: `S_t = a_t S_{t-1}(I - b_t k_t k_t^T) + b_t v_t k_t^T`."""
-    bsz, seq_len, num_heads, _ = q.shape
-    outputs: list[torch.Tensor] = []
+    """Exact token-by-token Gated DeltaNet recurrence (used for short decode steps)."""
+    with torch.amp.autocast(device_type=q.device.type, enabled=False):
+        q, k, v = q.float(), k.float(), v.float()
+        alpha, beta, state = alpha.float(), beta.float(), state.float()
+        bsz, seq_len, num_heads, _ = q.shape
+        outputs: list[torch.Tensor] = []
 
-    for t in range(seq_len):
-        if document_ids is not None and t > 0:
-            same_doc = (document_ids[:, t] == document_ids[:, t - 1]).float().view(bsz, 1, 1, 1)
-            state = state * same_doc
+        for t in range(seq_len):
+            if document_ids is not None and t > 0:
+                same_doc = (document_ids[:, t] == document_ids[:, t - 1]).float().view(bsz, 1, 1, 1)
+                state = state * same_doc
 
-        k_t = k[:, t]
-        v_t = v[:, t]
-        q_t = q[:, t]
-        a_t = alpha[:, t].view(bsz, num_heads, 1, 1)
-        b_t = beta[:, t].view(bsz, num_heads, 1)
+            k_t = k[:, t]
+            v_t = v[:, t]
+            q_t = q[:, t]
+            a_t = alpha[:, t].view(bsz, num_heads, 1, 1)
+            b_t = beta[:, t].view(bsz, num_heads, 1)
 
-        decayed_state = a_t * state
-        v_pred = torch.einsum("bhij,bhj->bhi", decayed_state, k_t)
-        u_t = b_t * (v_t - v_pred)
-        state = decayed_state + torch.einsum("bhi,bhj->bhij", u_t, k_t)
-        outputs.append(torch.einsum("bhij,bhj->bhi", state, q_t))
+            decayed_state = a_t * state
+            v_pred = torch.einsum("bhij,bhj->bhi", decayed_state, k_t)
+            u_t = b_t * (v_t - v_pred)
+            state = decayed_state + torch.einsum("bhi,bhj->bhij", u_t, k_t)
+            outputs.append(torch.einsum("bhij,bhj->bhi", state, q_t))
 
-    return torch.stack(outputs, dim=1), state
+        return torch.stack(outputs, dim=1), state
 
 
 def _delta_rule_chunkwise(
@@ -57,83 +114,123 @@ def _delta_rule_chunkwise(
     state: torch.Tensor,
     *,
     document_ids: torch.Tensor | None = None,
-    chunk_size: int = 32,
+    chunk_size: int = 128,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact WY-representation chunkwise parallel Gated DeltaNet in pure PyTorch."""
-    bsz, seq_len, num_heads, head_dim = q.shape
-    chunks_out: list[torch.Tensor] = []
+    """Sync-free fully-batched WY-representation chunkwise parallel Gated DeltaNet.
 
-    for start in range(0, seq_len, chunk_size):
-        end = min(start + chunk_size, seq_len)
-        c_len = end - start
+    Runs in FP32 (`autocast(enabled=False)`) to prevent FP16 log-decay/state overflow,
+    computes all intra-chunk decays, triangular WY solves, and output projections in
+    batched GPU kernels across all `N = ceil(T / C)` chunks simultaneously (zero `.item()`
+    CPU-GPU syncs), and minimizes the sequential loop to only `N` lightweight state carries.
+    """
+    with torch.amp.autocast(device_type=q.device.type, enabled=False):
+        q, k, v = q.float(), k.float(), v.float()
+        alpha, beta, state = alpha.float(), beta.float(), state.float()
 
-        q_c = q[:, start:end]
-        k_c = k[:, start:end]
-        v_c = v[:, start:end]
-        a_c = alpha[:, start:end]
-        b_c = beta[:, start:end]
+        bsz, seq_len, num_heads, head_dim = q.shape
+        c_len = min(chunk_size, seq_len)
+        pad_len = (c_len - (seq_len % c_len)) % c_len
 
-        # Check if a packed document boundary crosses inside this chunk
-        doc_c = document_ids[:, start:end] if document_ids is not None else None
-        has_boundary = False
-        if doc_c is not None:
-            if start > 0:
-                same_prev = (document_ids[:, start] == document_ids[:, start - 1]).float().view(bsz, 1, 1, 1)
-                state = state * same_prev
-            if c_len > 1 and bool((doc_c[:, 1:] != doc_c[:, :-1]).any().item()):
-                has_boundary = True
+        if pad_len > 0:
+            q = F.pad(q, (0, 0, 0, 0, 0, pad_len))
+            k = F.pad(k, (0, 0, 0, 0, 0, pad_len))
+            v = F.pad(v, (0, 0, 0, 0, 0, pad_len))
+            alpha = F.pad(alpha, (0, 0, 0, pad_len), value=1.0)  # alpha=1, beta=0 preserves state exactly
+            beta = F.pad(beta, (0, 0, 0, pad_len), value=0.0)
+            if document_ids is not None:
+                pad_docs = document_ids[:, -1:].expand(bsz, pad_len)
+                document_ids = torch.cat((document_ids, pad_docs), dim=1)
 
-        if has_boundary or c_len == 1:
-            out_c, state = _delta_rule_recurrent(q_c, k_c, v_c, a_c, b_c, state, document_ids=doc_c)
-            chunks_out.append(out_c)
-            continue
+        t_pad = seq_len + pad_len
+        n_chunks = t_pad // c_len
 
-        # Parallel WY formulation inside same-document chunk: (B, H, C, D)
-        qh = q_c.transpose(1, 2)
-        kh = k_c.transpose(1, 2)
-        vh = v_c.transpose(1, 2)
-        log_a = torch.log(a_c.transpose(1, 2).clamp(min=1e-6))  # (B, H, C)
-        gamma = torch.cumsum(log_a, dim=-1)  # (B, H, C)
-        bh = b_c.transpose(1, 2)  # (B, H, C)
+        # Parallel chunk tensors: (B, H, N, C, D) and (B, H, N, C)
+        qh = q.view(bsz, n_chunks, c_len, num_heads, head_dim).permute(0, 3, 1, 2, 4)
+        kh = k.view(bsz, n_chunks, c_len, num_heads, head_dim).permute(0, 3, 1, 2, 4)
+        vh = v.view(bsz, n_chunks, c_len, num_heads, head_dim).permute(0, 3, 1, 2, 4)
+        ah = alpha.view(bsz, n_chunks, c_len, num_heads).permute(0, 3, 1, 2)
+        bh = beta.view(bsz, n_chunks, c_len, num_heads).permute(0, 3, 1, 2)
 
-        # Pairwise decay ratio exp(gamma_i - gamma_j) for j <= i (clamped strictly lower/causal)
-        diff = gamma.unsqueeze(-1) - gamma.unsqueeze(-2)  # (B, H, C, C)
-        causal_mask = torch.tril(torch.ones(c_len, c_len, device=q.device, dtype=torch.bool))
-        strict_lower = torch.tril(torch.ones(c_len, c_len, device=q.device, dtype=torch.bool), diagonal=-1)
-        decay_tril = torch.exp(diff.masked_fill(~causal_mask, -1e9)) * causal_mask.float()
-        decay_strict = torch.exp(diff.masked_fill(~strict_lower, -1e9)) * strict_lower.float()
+        log_a = torch.log(ah.clamp(min=1e-6))  # (B, H, N, C), always <= 0
+        causal = torch.tril(torch.ones(c_len, c_len, device=q.device, dtype=torch.bool))
+        strict = torch.tril(torch.ones(c_len, c_len, device=q.device, dtype=torch.bool), diagonal=-1)
 
-        # Solve unit lower-triangular system (I + M) [U, W] = [b*V, b*exp(gamma)*K]
-        kk = torch.matmul(kh, kh.transpose(-1, -2))  # (B, H, C, C)
+        if document_ids is not None:
+            doc_chunks = document_ids.view(bsz, n_chunks, c_len)  # (B, N, C)
+            same_pair = (doc_chunks.unsqueeze(-1) == doc_chunks.unsqueeze(-2)).unsqueeze(1)  # (B, 1, N, C, C)
+            causal_m = causal & same_pair
+            strict_m = strict & same_pair
+
+            # Segmented cumulative sum per document: doc 0's alpha never enters doc 1's graph (exact 0.0 cross-doc grad)
+            gamma = torch.matmul(causal_m.float(), log_a.unsqueeze(-1)).squeeze(-1)  # (B, H, N, C)
+
+            prev_last = torch.cat((document_ids[:, :1], doc_chunks[:, :-1, -1]), dim=1)  # (B, N)
+            from_prev = (doc_chunks == prev_last.unsqueeze(-1)).unsqueeze(1).unsqueeze(-1).float()  # (B, 1, N, C, 1)
+            doc_end = doc_chunks[:, :, -1:]  # (B, N, 1)
+            to_end_mask: torch.Tensor | None = (doc_chunks == doc_end).unsqueeze(1)  # (B, 1, N, C) bool
+            to_end: torch.Tensor | float = to_end_mask.unsqueeze(-1).float()  # (B, 1, N, C, 1)
+            survive_prev: torch.Tensor | float = (
+                (doc_end.squeeze(-1) == prev_last).unsqueeze(1).unsqueeze(-1).unsqueeze(-1).float()
+            )
+        else:
+            causal_m = causal
+            strict_m = strict
+            gamma = torch.cumsum(log_a, dim=-1)  # (B, H, N, C)
+            from_prev = 1.0
+            to_end_mask = None
+            to_end = 1.0
+            survive_prev = 1.0
+
+        diff = gamma.unsqueeze(-1) - gamma.unsqueeze(-2)  # (B, H, N, C, C)
+
+        # Masked intra-chunk decays (masked BEFORE exp so cross-doc/upper entries never produce inf*0=NaN)
+        decay_tril = torch.exp(diff.masked_fill(~causal_m, -1e9)) * causal_m.float()
+        decay_strict = torch.exp(diff.masked_fill(~strict_m, -1e9)) * strict_m.float()
+        exp_gamma = torch.exp(gamma).unsqueeze(-1) * from_prev  # (B, H, N, C, 1)
+
+        # Solve ALL (B * H * N) unit lower-triangular WY systems simultaneously in 1 batched GPU call
+        kk = torch.matmul(kh, kh.transpose(-1, -2))  # (B, H, N, C, C)
         eye = torch.eye(c_len, device=q.device, dtype=q.dtype)
         lhs = eye + (bh.unsqueeze(-1) * decay_strict * kk)
-
-        exp_gamma = torch.exp(gamma).unsqueeze(-1)  # (B, H, C, 1)
-        rhs_v = bh.unsqueeze(-1) * vh
-        rhs_k = (bh.unsqueeze(-1) * exp_gamma) * kh
-        rhs = torch.cat((rhs_v, rhs_k), dim=-1)  # (B, H, C, 2D)
-
+        rhs = torch.cat((bh.unsqueeze(-1) * vh, (bh.unsqueeze(-1) * exp_gamma) * kh), dim=-1)  # (B, H, N, C, 2D)
         solved = torch.linalg.solve_triangular(lhs, rhs, upper=False, unitriangular=True)
-        u_mat, w_mat = solved.split(head_dim, dim=-1)
+        u_all, w_all = solved.split(head_dim, dim=-1)  # each (B, H, N, C, D)
 
-        # Effective chunk updates U_eff = U - W @ S_0^T
-        u_eff = u_mat - torch.matmul(w_mat, state.transpose(-1, -2))
+        # Parallel QK attention & state-carry scaling factors across all chunks
+        qk_all = torch.matmul(qh, kh.transpose(-1, -2)) * decay_tril  # (B, H, N, C, C)
+        q_scaled_all = exp_gamma * qh                                 # (B, H, N, C, D)
+        gamma_end = gamma[:, :, :, -1:].unsqueeze(-1)                 # (B, H, N, 1, 1)
+        k_exp_arg = gamma_end.squeeze(-1) - gamma                     # (B, H, N, C)
+        if to_end_mask is not None:
+            k_exp_arg = k_exp_arg.masked_fill(~to_end_mask, -1e9)
+        k_scaled_all = torch.exp(k_exp_arg).unsqueeze(-1) * to_end * kh  # (B, H, N, C, D)
+        state_decay_all = torch.exp(gamma_end) * survive_prev            # (B, H, N, 1, 1)
 
-        # Parallel chunk outputs: (exp(gamma) * Q) @ S_0^T + (tril(Q K^T) * decay) @ U_eff
-        qk = torch.matmul(qh, kh.transpose(-1, -2)) * decay_tril
-        out_h = torch.matmul(exp_gamma * qh, state.transpose(-1, -2)) + torch.matmul(qk, u_eff)
-        chunks_out.append(out_h.transpose(1, 2))
+        # Minimal inter-chunk state carry (only N = T/128 = 16 iterations of 2 matmuls, zero CPU syncs)
+        u_chunks = u_all.unbind(dim=2)
+        w_chunks = w_all.unbind(dim=2)
+        ks_chunks = k_scaled_all.unbind(dim=2)
+        sd_chunks = state_decay_all.unbind(dim=2)
 
-        # Exact end-of-chunk state update
-        gamma_end = gamma[:, :, -1:].unsqueeze(-1)  # (B, H, 1, 1)
-        k_scaled = torch.exp(gamma_end.squeeze(-1) - gamma).unsqueeze(-1) * kh  # (B, H, C, D)
-        state = torch.exp(gamma_end) * state + torch.matmul(u_eff.transpose(-1, -2), k_scaled)
+        states_list: list[torch.Tensor] = []
+        u_eff_list: list[torch.Tensor] = []
+        for c in range(n_chunks):
+            states_list.append(state)
+            u_eff = u_chunks[c] - torch.matmul(w_chunks[c], state.transpose(-1, -2))
+            u_eff_list.append(u_eff)
+            state = sd_chunks[c] * state + torch.matmul(u_eff.transpose(-1, -2), ks_chunks[c])
 
-    return torch.cat(chunks_out, dim=1), state
+        # Hoisted parallel output projection across ALL N chunks simultaneously in 1 batched GPU call
+        states_all = torch.stack(states_list, dim=2)  # (B, H, N, D, D)
+        u_eff_all = torch.stack(u_eff_list, dim=2)    # (B, H, N, C, D)
+        out_all = torch.matmul(q_scaled_all, states_all.transpose(-1, -2)) + torch.matmul(qk_all, u_eff_all)
+
+        out = out_all.permute(0, 2, 3, 1, 4).reshape(bsz, t_pad, num_heads, head_dim)
+        return out[:, :seq_len], state
 
 
 class GatedDeltaNet(nn.Module):
-    """Gated DeltaNet recurrence layer with chunkwise WY fast-path and optional `fla` Triton kernel."""
+    """Gated DeltaNet recurrence layer with sync-free batched WY chunking and optional `fla` Triton kernel."""
 
     def __init__(
         self,
@@ -144,7 +241,7 @@ class GatedDeltaNet(nn.Module):
         conv_kernel: int = 4,
         use_gate: bool = True,
         use_short_conv: bool = True,
-        chunk_size: int = 32,
+        chunk_size: int = 128,
         rms_norm_eps: float = 1e-6,
         layer_idx: int = 0,
     ) -> None:
@@ -201,20 +298,11 @@ class GatedDeltaNet(nn.Module):
             rstate.conv_state = padded[:, :, -(k_size - 1) :].detach() if k_size > 1 else None
             return F.silu(self.conv1d(padded)).transpose(1, 2)
 
-        padded = F.pad(x, (k_size - 1, 0))
         if document_ids is not None and k_size > 1:
-            # Zero out conv taps that reach across packed document boundaries
-            padded_docs = F.pad(document_ids, (k_size - 1, 0), value=-1)
-            doc_win = padded_docs.unfold(dimension=1, size=k_size, step=1)  # (B, T, K)
-            same_doc = (doc_win == document_ids.unsqueeze(-1)).to(x.dtype)  # (B, T, K)
-            x_win = padded.unfold(dimension=2, size=k_size, step=1)  # (B, C, T, K)
-            w = self.conv1d.weight.squeeze(1)  # (C, K)
-            conv_out = torch.einsum("bctk,btk,ck->bct", x_win, same_doc, w)
-            if self.conv1d.bias is not None:
-                conv_out = conv_out + self.conv1d.bias.view(1, -1, 1)
+            conv_out = _DocIsolatedConv1dFn.apply(x, self.conv1d.weight, self.conv1d.bias, document_ids)
             return F.silu(conv_out).transpose(1, 2)
 
-        return F.silu(self.conv1d(padded)).transpose(1, 2)
+        return F.silu(self.conv1d(F.pad(x, (k_size - 1, 0)))).transpose(1, 2)
 
     def forward(
         self,
@@ -245,7 +333,7 @@ class GatedDeltaNet(nn.Module):
             else x.new_zeros(bsz, self.num_heads, self.head_dim, self.head_dim, dtype=torch.float32)
         )
 
-        # Optional `flash-linear-attention` Triton fast path (training on CUDA without doc_ids/cache)
+        # Optional `flash-linear-attention` Triton fast path (CUDA training without doc_ids/cache)
         if _fla_chunk_gdn is not None and x.is_cuda and kv_cache is None and document_ids is None and seq_len >= 32:
             g_log = torch.log(alpha.clamp(min=1e-6))
             out_fp32, _ = _fla_chunk_gdn(q, k, v, g=g_log, beta=beta)

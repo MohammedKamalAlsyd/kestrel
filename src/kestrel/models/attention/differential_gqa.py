@@ -123,9 +123,32 @@ class DifferentialGQA(nn.Module):
             mask = precomputed_mask  # type: ignore[assignment]
 
         scale = 1.0 / math.sqrt(self.half_dim)
-        gqa = self.num_kv_heads != self.num_heads
-        attn1 = F.scaled_dot_product_attention(q1, k1, v, attn_mask=mask, is_causal=(mask is None), scale=scale, enable_gqa=gqa)
-        attn2 = F.scaled_dot_product_attention(q2, k2, v, attn_mask=mask, is_causal=(mask is None), scale=scale, enable_gqa=gqa)
+        # Expand KV heads explicitly so SDPA hits fused Flash / Memory-Efficient kernels with attn_mask
+        if self.num_kv_heads != self.num_heads:
+            n_rep = self.num_heads // self.num_kv_heads
+            k1_attn = (
+                k1.unsqueeze(2)
+                .expand(bsz, self.num_kv_heads, n_rep, kv_len, self.half_dim)
+                .reshape(bsz, self.num_heads, kv_len, self.half_dim)
+            )
+            k2_attn = (
+                k2.unsqueeze(2)
+                .expand(bsz, self.num_kv_heads, n_rep, kv_len, self.half_dim)
+                .reshape(bsz, self.num_heads, kv_len, self.half_dim)
+            )
+            v_attn = (
+                v.unsqueeze(2)
+                .expand(bsz, self.num_kv_heads, n_rep, kv_len, self.head_dim)
+                .reshape(bsz, self.num_heads, kv_len, self.head_dim)
+            )
+        else:
+            k1_attn, k2_attn, v_attn = k1, k2, v
+
+        if mask is not None and mask.dtype != q1.dtype:
+            mask = mask.to(q1.dtype)
+
+        attn1 = F.scaled_dot_product_attention(q1, k1_attn, v_attn, attn_mask=mask, is_causal=(mask is None), scale=scale)
+        attn2 = F.scaled_dot_product_attention(q2, k2_attn, v_attn, attn_mask=mask, is_causal=(mask is None), scale=scale)
 
         diff = attn1 - self._compute_lambda(attn1.dtype) * attn2
         diff = self.subln(diff) * (1.0 - self.lambda_init)

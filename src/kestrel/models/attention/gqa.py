@@ -108,13 +108,32 @@ class GroupedQueryAttention(nn.Module):
         else:
             mask = precomputed_mask  # type: ignore[assignment]
 
+        # Expand KV heads explicitly so PyTorch SDPA hits fused Flash / Memory-Efficient kernels
+        # (passing `enable_gqa=True` with an `attn_mask` silently falls back to O(T^2) math SDPA).
+        if self.num_kv_heads != self.num_heads:
+            n_rep = self.num_heads // self.num_kv_heads
+            k_attn = (
+                k.unsqueeze(2)
+                .expand(bsz, self.num_kv_heads, n_rep, kv_len, self.head_dim)
+                .reshape(bsz, self.num_heads, kv_len, self.head_dim)
+            )
+            v_attn = (
+                v.unsqueeze(2)
+                .expand(bsz, self.num_kv_heads, n_rep, kv_len, self.head_dim)
+                .reshape(bsz, self.num_heads, kv_len, self.head_dim)
+            )
+        else:
+            k_attn, v_attn = k, v
+
+        if mask is not None and mask.dtype != q.dtype:
+            mask = mask.to(q.dtype)
+
         out = F.scaled_dot_product_attention(
             q,
-            k,
-            v,
+            k_attn,
+            v_attn,
             attn_mask=mask,
             is_causal=(mask is None),
-            enable_gqa=(self.num_kv_heads != self.num_heads),
         )
         out = out.transpose(1, 2).contiguous().view(bsz, seq_len, self.num_heads * self.head_dim)
         return self.o_proj(out), v_raw
