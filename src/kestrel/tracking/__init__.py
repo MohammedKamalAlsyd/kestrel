@@ -7,6 +7,8 @@ from kestrel.tracking.mlflow_tracker import (
     configure_dagshub_tracking,
     ensure_experiment,
     flatten_dict,
+    load_experiment_runs,
+    merge_mlflow_runs,
     resolve_tracking_uri,
 )
 
@@ -17,5 +19,7 @@ __all__ = [
     "configure_dagshub_tracking",
     "ensure_experiment",
     "flatten_dict",
+    "load_experiment_runs",
+    "merge_mlflow_runs",
     "resolve_tracking_uri",
 ]

@@ -44,6 +44,8 @@ def save_checkpoint(
     best_val_loss: float,
     model_config: dict[str, Any],
     train_config: dict[str, Any],
+    mlflow_run_id: str | None = None,
+    run_name: str | None = None,
 ) -> Path:
     """Save HF-format weights (if supported) plus full optimizer/training state for exact resume."""
     root = Path(ckpt_dir)
@@ -61,6 +63,8 @@ def save_checkpoint(
             "step": step,
             "tokens_seen": tokens_seen,
             "best_val_loss": best_val_loss,
+            "mlflow_run_id": mlflow_run_id,
+            "run_name": run_name,
             "optimizers": {k: opt.state_dict() for k, opt in optimizers.items()},
             "scaler": scaler.state_dict() if scaler is not None and scaler.is_enabled() else None,
             "model_config": model_config,
@@ -69,6 +73,21 @@ def save_checkpoint(
         root / "training_state.pt",
     )
     return hf_dir if hf_dir.is_dir() else root
+
+
+def read_checkpoint_metadata(ckpt_dir: str | Path) -> dict[str, Any]:
+    """Read lightweight run/progress metadata from a checkpoint's `training_state.pt`."""
+    state_file = Path(ckpt_dir) / "training_state.pt"
+    if not state_file.is_file():
+        return {}
+    state = torch.load(state_file, map_location="cpu", weights_only=False)
+    return {
+        "step": int(state.get("step", 0)),
+        "tokens_seen": int(state.get("tokens_seen", 0)),
+        "best_val_loss": float(state.get("best_val_loss", float("inf"))),
+        "mlflow_run_id": state.get("mlflow_run_id"),
+        "run_name": state.get("run_name"),
+    }
 
 
 def load_checkpoint(

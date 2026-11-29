@@ -184,6 +184,7 @@ class KestrelMLflowTracker:
         self._param_counts: dict[str, int] = {}
         self._git_info: dict[str, str] = {}
         self._hf_hub_info: dict[str, str] = {}
+        self._existing_params: dict[str, str] = {}
 
     def __enter__(self) -> KestrelMLflowTracker:
         if not self.enabled:
@@ -239,6 +240,23 @@ class KestrelMLflowTracker:
             **self._git_info,
             **self.cfg.tags,
         }
+        self._existing_params = {}
+        if self.cfg.resume_run_id:
+            try:
+                self._active_run = mlflow.start_run(run_id=self.cfg.resume_run_id)
+                self.run_id = str(self._active_run.info.run_id)
+                if getattr(self._active_run.info, "run_name", None):
+                    self.run_name = str(self._active_run.info.run_name)
+                self._existing_params = dict(getattr(self._active_run.data, "params", {}) or {})
+                mlflow.set_tags({**tags, "resumed": "true"})
+                return self
+            except Exception as exc:
+                warnings.warn(
+                    f"Could not resume MLflow run '{self.cfg.resume_run_id}' ({exc}); starting a new run.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
         self._active_run = mlflow.start_run(run_name=self.run_name, tags=tags)
         self.run_id = str(self._active_run.info.run_id)
         return self
@@ -254,9 +272,12 @@ class KestrelMLflowTracker:
             return
 
         flat = {**flatten_dict(model_config, prefix="model"), **flatten_dict(train_config, prefix="train")}
-        items = list(flat.items())
+        # MLflow forbids mutating already-logged params when resuming an existing run
+        items = [(k, v) for k, v in flat.items() if k not in self._existing_params]
         for idx in range(0, len(items), 100):
-            self._mlflow.log_params(dict(items[idx : idx + 100]))
+            batch = dict(items[idx : idx + 100])
+            self._mlflow.log_params(batch)
+            self._existing_params.update(batch)
 
         with tempfile.TemporaryDirectory(prefix="kestrel_cfg_") as tmp:
             p = Path(tmp)
@@ -271,7 +292,12 @@ class KestrelMLflowTracker:
         active = int(raw.count_active_parameters()) if hasattr(raw, "count_active_parameters") else total
         self._param_counts = {"total": total, "active": active}
         if self.enabled and self._mlflow is not None:
-            self._mlflow.log_params({f"params.{k}": str(v) for k, v in self._param_counts.items()})
+            new_params = {
+                f"params.{k}": str(v) for k, v in self._param_counts.items() if f"params.{k}" not in self._existing_params
+            }
+            if new_params:
+                self._mlflow.log_params(new_params)
+                self._existing_params.update(new_params)
         return dict(self._param_counts)
 
     def log_metrics(self, metrics: dict[str, float], step: int | None = None) -> None:
@@ -462,3 +488,202 @@ class KestrelMLflowTracker:
             writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(rows)
+
+
+def _resolve_remote_read_uri(tracking_uri: str | None = None, dagshub_repo: str | None = None) -> str | None:
+    """Resolve an MLflow URI for reading remote runs (supports anonymous reads on public DagsHub repos)."""
+    if tracking_uri and tracking_uri.strip():
+        return tracking_uri.strip()
+    configured = configure_dagshub_tracking(dagshub_repo=dagshub_repo)
+    if configured:
+        return configured
+    repo = (dagshub_repo or os.environ.get("DAGSHUB_REPO") or "").strip()
+    if "/" in repo:
+        owner, repo_name = (part.strip() for part in repo.split("/", 1))
+        return f"https://dagshub.com/{owner}/{repo_name}.mlflow"
+    env_uri = os.environ.get("MLFLOW_TRACKING_URI", "").strip()
+    return env_uri or None
+
+
+def _resolve_run_id(client: Any, experiment_id: str, run_ref: str) -> str:
+    """Accept either an exact MLflow `run_id` or a run-name substring/prefix."""
+    try:
+        client.get_run(run_ref)
+        return run_ref
+    except Exception:
+        pass
+    runs = client.search_runs([experiment_id], order_by=["attributes.start_time DESC"])
+    matches = [r for r in runs if run_ref in (r.info.run_name or "")]
+    if len(matches) == 1:
+        return str(matches[0].info.run_id)
+    if len(matches) > 1:
+        names = [f"{r.info.run_name} ({r.info.run_id})" for r in matches]
+        raise ValueError(f"Ambiguous run reference '{run_ref}'; matches: {names}")
+    raise ValueError(f"No MLflow run found matching '{run_ref}' in experiment '{experiment_id}'.")
+
+
+def merge_mlflow_runs(
+    tracking_uri: str,
+    base_run: str,
+    continuation_run: str,
+    *,
+    experiment_name: str = DEFAULT_EXPERIMENT_NAME,
+    delete_continuation: bool = True,
+    mark_finished: bool = True,
+) -> dict[str, Any]:
+    """Merge a continuation MLflow run into its base run (metrics + tags) and optionally delete the duplicate.
+
+    `base_run` and `continuation_run` can each be an exact MLflow `run_id` or a unique run-name prefix
+    (for example `"20261128_154942_"` and `"20261129_065342_"`).
+    """
+    from mlflow.entities import Metric, RunTag
+    from mlflow.tracking import MlflowClient
+
+    client = MlflowClient(tracking_uri=tracking_uri)
+    exp = client.get_experiment_by_name(experiment_name)
+    if exp is None:
+        raise ValueError(f"Experiment '{experiment_name}' not found at '{tracking_uri}'.")
+
+    base_id = _resolve_run_id(client, exp.experiment_id, base_run)
+    cont_id = _resolve_run_id(client, exp.experiment_id, continuation_run)
+    if base_id == cont_id:
+        raise ValueError("base_run and continuation_run resolved to the same run_id.")
+
+    cont = client.get_run(cont_id)
+    metrics_to_log: list[Any] = []
+    for key in sorted(cont.data.metrics.keys()):
+        for pt in client.get_metric_history(cont_id, key):
+            metrics_to_log.append(Metric(key=pt.key, value=pt.value, timestamp=pt.timestamp, step=pt.step))
+
+    for i in range(0, len(metrics_to_log), 1000):
+        client.log_batch(base_id, metrics=metrics_to_log[i : i + 1000])
+
+    tags_to_copy = [
+        RunTag(k, v)
+        for k, v in cont.data.tags.items()
+        if not k.startswith("mlflow.") and v is not None
+    ]
+    tags_to_copy.append(RunTag("merged_from_run_id", cont_id))
+    for i in range(0, len(tags_to_copy), 100):
+        client.log_batch(base_id, tags=tags_to_copy[i : i + 100])
+
+    if mark_finished:
+        client.set_terminated(base_id, status="FINISHED")
+    if delete_continuation:
+        client.delete_run(cont_id)
+
+    return {
+        "base_run_id": base_id,
+        "continuation_run_id": cont_id,
+        "metrics_copied": len(metrics_to_log),
+        "tags_copied": len(tags_to_copy),
+        "deleted_continuation": delete_continuation,
+    }
+
+
+def load_experiment_runs(
+    *,
+    tracking_uri: str | None = None,
+    dagshub_repo: str | None = None,
+    experiment_name: str = DEFAULT_EXPERIMENT_NAME,
+    local_experiments_dir: str | Path = "experiments",
+    metric_keys: tuple[str, ...] = (
+        "val/loss",
+        "train/lm",
+        "capacity/erank",
+        "plateau/alpha",
+        "perf/tokens_per_sec",
+    ),
+    include_failed: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], str]:
+    """Load run summaries and step-wise metric histories, checking remote DagsHub/MLflow FIRST.
+
+    Falls back to local `experiments/runs/*/history.csv` when remote MLflow is unavailable or empty.
+    Returns `(summary_rows, histories_by_run_name, source_label)`.
+    """
+    remote_uri = _resolve_remote_read_uri(tracking_uri=tracking_uri, dagshub_repo=dagshub_repo)
+    if remote_uri:
+        try:
+            from mlflow.tracking import MlflowClient
+
+            client = MlflowClient(tracking_uri=remote_uri)
+            exp = client.get_experiment_by_name(experiment_name)
+            if exp is not None:
+                runs = client.search_runs([exp.experiment_id], order_by=["attributes.start_time ASC"])
+                summary_rows: list[dict[str, Any]] = []
+                histories: dict[str, list[dict[str, Any]]] = {}
+
+                for run in runs:
+                    status = str(run.info.status)
+                    if not include_failed and status in ("FAILED", "KILLED"):
+                        continue
+                    if not run.data.metrics:
+                        continue
+
+                    run_id = str(run.info.run_id)
+                    run_name = str(run.info.run_name or run_id[:12])
+                    by_step: dict[int, dict[str, Any]] = {}
+                    for key in metric_keys:
+                        if key not in run.data.metrics:
+                            continue
+                        for pt in client.get_metric_history(run_id, key):
+                            row = by_step.setdefault(int(pt.step), {"step": int(pt.step)})
+                            row[key] = float(pt.value)
+
+                    if by_step:
+                        histories[run_name] = [by_step[s] for s in sorted(by_step)]
+
+                    val_pts = [r["val/loss"] for r in histories.get(run_name, []) if "val/loss" in r]
+                    summary_rows.append(
+                        {
+                            "run_name": run_name,
+                            "run_id": run_id,
+                            "blueprint": run.data.tags.get("blueprint", ""),
+                            "track": run.data.tags.get("track", ""),
+                            "status": status,
+                            "best_val_loss": min(val_pts) if val_pts else run.data.metrics.get("val/loss"),
+                            "erank": run.data.metrics.get("capacity/erank"),
+                            "alpha": run.data.metrics.get("plateau/alpha"),
+                            "tok_per_sec": run.data.metrics.get("perf/tokens_per_sec"),
+                            "hf_repo_id": run.data.tags.get("hf_hub.repo_id", run.data.params.get("model.hf_repo_id", "")),
+                        }
+                    )
+
+                if summary_rows or histories:
+                    return summary_rows, histories, f"remote:{remote_uri}"
+        except Exception as exc:
+            warnings.warn(
+                f"Remote MLflow query failed ({exc}); falling back to local '{local_experiments_dir}'.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+    # Local fallback: read `experiments/runs/*/history.csv` and `runs_index.csv`
+    exp_root = Path(local_experiments_dir)
+    summary_rows = []
+    index_csv = exp_root / "runs_index.csv"
+    if index_csv.is_file():
+        with index_csv.open("r", encoding="utf-8", newline="") as fh:
+            summary_rows = list(csv.DictReader(fh))
+
+    histories = {}
+    runs_root = exp_root / "runs"
+    if runs_root.is_dir():
+        for run_dir in sorted(runs_root.iterdir(), key=lambda p: p.stat().st_mtime):
+            hist_file = run_dir / "history.csv"
+            if hist_file.is_file():
+                with hist_file.open("r", encoding="utf-8", newline="") as fh:
+                    rows = []
+                    for raw in csv.DictReader(fh):
+                        parsed: dict[str, Any] = {}
+                        for k, v in raw.items():
+                            if v in ("", None):
+                                continue
+                            try:
+                                parsed[k] = int(v) if k == "step" else float(v)
+                            except ValueError:
+                                parsed[k] = v
+                        rows.append(parsed)
+                    if rows:
+                        histories[run_dir.name] = rows
+    return summary_rows, histories, f"local:{exp_root}"

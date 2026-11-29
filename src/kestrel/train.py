@@ -64,6 +64,7 @@ from kestrel.utils.train import (
     find_latest_checkpoint,
     load_checkpoint,
     prune_step_checkpoints,
+    read_checkpoint_metadata,
     save_checkpoint,
     setup_runtime,
     unwrap_model,
@@ -430,10 +431,17 @@ def _train_inner(cfg: TrainConfig, runtime: Any, model: nn.Module | None = None)
     start_step, tokens_seen, best_val_loss = (
         load_checkpoint(resume_path, model, optimizers, scaler, device) if resume_path is not None else (0, 0, float("inf"))
     )
+    if resume_path is not None:
+        ckpt_meta = read_checkpoint_metadata(resume_path)
+        if not tcfg.resume_run_id and ckpt_meta.get("mlflow_run_id"):
+            tcfg.resume_run_id = str(ckpt_meta["mlflow_run_id"])
+        if not tcfg.run_name and ckpt_meta.get("run_name"):
+            tcfg.run_name = str(ckpt_meta["run_name"])
     if is_main and resume_path is not None:
+        run_note = f", mlflow_run_id={tcfg.resume_run_id}" if tcfg.resume_run_id else ""
         print(
             f"[kestrel.train] Resumed from {resume_path} "
-            f"(step={start_step}, tokens={tokens_seen:,}, best_val={best_val_loss:.4f})"
+            f"(step={start_step}, tokens={tokens_seen:,}, best_val={best_val_loss:.4f}{run_note})"
         )
 
     # Data: async prefetched training stream + fixed held-out validation batches
@@ -466,6 +474,7 @@ def _train_inner(cfg: TrainConfig, runtime: Any, model: nn.Module | None = None)
             return save_checkpoint(
                 ckpt_root / tag, model, optimizers, scaler, step=step, tokens_seen=tokens_seen,
                 best_val_loss=best_val_loss, model_config=model_cfg, train_config=train_cfg,
+                mlflow_run_id=tracker.run_id, run_name=tracker.run_name,
             )
 
         if is_main:

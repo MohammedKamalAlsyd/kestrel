@@ -198,3 +198,77 @@ def test_prefetch_batches_and_capacity_hooks() -> None:
             o.zero_grad(set_to_none=True)
         after = mon.after_step()
     assert "plateau/trajectory_straightness" in after
+
+
+def test_mlflow_resume_merge_and_remote_first_loader(tmp_path: Path) -> None:
+    """Verify MLflow run resume (no param conflict), run merging, and MLflow-first run loading."""
+    from kestrel.config import TrackingConfig
+    from kestrel.tracking import KestrelMLflowTracker, load_experiment_runs, merge_mlflow_runs
+
+    db_uri = f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}"
+
+    # 1) Start a run, log step 100, then resume the SAME run_id with a changed param (must not raise)
+    tcfg1 = TrackingConfig(
+        tracking_uri=db_uri,
+        experiment_name="kestrel_test",
+        run_name="20261128_154942_Kestrel-350M-Hybrid-GDN-H1_track_b_hybrid",
+        blueprint="Kestrel-350M-Hybrid-GDN-H1",
+        track="track_b_hybrid",
+        export_github_snapshot=False,
+    )
+    with KestrelMLflowTracker(tcfg1) as tr1:
+        tr1.log_configs({"vocab_size": 128}, {"resume_from": None})
+        tr1.log_metrics({"val/loss": 5.5, "capacity/erank": 450.0}, step=100)
+        run1_id = tr1.run_id
+    assert run1_id is not None
+
+    tcfg_resume = TrackingConfig(
+        tracking_uri=db_uri,
+        experiment_name="kestrel_test",
+        resume_run_id=run1_id,
+        blueprint="Kestrel-350M-Hybrid-GDN-H1",
+        track="track_b_hybrid",
+        export_github_snapshot=False,
+    )
+    with KestrelMLflowTracker(tcfg_resume) as tr_res:
+        assert tr_res.run_id == run1_id
+        # Different resume_from value must be skipped safely instead of raising MlflowException
+        tr_res.log_configs({"vocab_size": 128}, {"resume_from": "auto", "new_param": "ok"})
+        tr_res.log_metrics({"val/loss": 4.8, "capacity/erank": 510.0}, step=200)
+
+    # 2) Simulate a split continuation run and merge it into run1 by name prefix
+    tcfg2 = TrackingConfig(
+        tracking_uri=db_uri,
+        experiment_name="kestrel_test",
+        run_name="20261129_065342_Kestrel-350M-Hybrid-GDN-H1_track_b_hybrid",
+        blueprint="Kestrel-350M-Hybrid-GDN-H1",
+        track="track_b_hybrid",
+        tags={"hf_hub.repo_id": "MohammedKamal23/kestrel-350m-hybrid-gdn"},
+        export_github_snapshot=False,
+    )
+    with KestrelMLflowTracker(tcfg2) as tr2:
+        tr2.log_metrics({"val/loss": 4.1, "capacity/erank": 553.2, "plateau/alpha": 0.72}, step=500)
+
+    merged = merge_mlflow_runs(
+        db_uri,
+        base_run="20261128_154942_",
+        continuation_run="20261129_065342_",
+        experiment_name="kestrel_test",
+        delete_continuation=True,
+    )
+    assert merged["base_run_id"] == run1_id
+    assert merged["metrics_copied"] == 3
+
+    # 3) Load via MLflow-first loader (should return 1 unified run with steps 100, 200, 500)
+    summary, histories, source = load_experiment_runs(
+        tracking_uri=db_uri,
+        experiment_name="kestrel_test",
+        local_experiments_dir=tmp_path / "empty_local",
+    )
+    assert source.startswith("remote:")
+    assert len(summary) == 1
+    assert summary[0]["run_id"] == run1_id
+    assert summary[0]["best_val_loss"] == pytest.approx(4.1)
+    assert summary[0]["hf_repo_id"] == "MohammedKamal23/kestrel-350m-hybrid-gdn"
+    steps = [r["step"] for r in histories[summary[0]["run_name"]]]
+    assert steps == [100, 200, 500]

@@ -7,6 +7,7 @@ from kestrel.utils.train.checkpoint import (
     load_checkpoint,
     prune_step_checkpoints,
     push_checkpoint_to_hub,
+    read_checkpoint_metadata,
     save_checkpoint,
     unwrap_model,
 )
@@ -65,6 +66,7 @@ __all__ = [
     "precision",
     "prune_step_checkpoints",
     "push_checkpoint_to_hub",
+    "read_checkpoint_metadata",
     "resolve_device",
     "resolve_dtype",
     "runtime",

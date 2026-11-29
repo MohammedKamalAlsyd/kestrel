@@ -16,6 +16,7 @@ class TrackingConfig:
     tracking_uri: str | None = None  # Explicit MLflow URI override (or MLFLOW_TRACKING_URI env)
     experiment_name: str = DEFAULT_EXPERIMENT_NAME
     run_name: str | None = None
+    resume_run_id: str | None = None  # Re-open existing MLflow run on checkpoint resume instead of splitting runs
     stage: str = "stage1_ablation"
     track: str = "track_a_dense"
     blueprint: str = "custom"
