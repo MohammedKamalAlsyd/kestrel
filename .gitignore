@@ -8,3 +8,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local secrets, caches & run artifacts
+.env
+.hf_cache/
+artifacts/

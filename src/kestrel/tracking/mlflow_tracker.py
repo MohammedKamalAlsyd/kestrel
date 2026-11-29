@@ -581,26 +581,85 @@ def merge_mlflow_runs(
     }
 
 
+DEFAULT_COMPARISON_METRICS: tuple[str, ...] = (
+    "val/loss",
+    "val/ppl",
+    "val/loss_common",
+    "val/loss_tail",
+    "val/loss_early",
+    "val/loss_late",
+    "val/long_context_gain",
+    "train/lm",
+    "train/grad_norm",
+    "capacity/erank",
+    "capacity/erank_ratio",
+    "capacity/moe_routing_entropy_norm",
+    "plateau/alpha",
+    "plateau/l_inf",
+    "plateau/delta_per_2x_tokens",
+    "plateau/proj_delta_next_2x",
+    "perf/tokens_per_sec",
+    "progress/tokens_seen",
+    "progress/gpu_hours",
+    "grad/step_cosine",
+    "grad/update_ratio_muon",
+    "grad/update_ratio_adamw",
+    "moe/bias_std_mean",
+)
+
+
+def _backfill_run_history(rows: list[dict[str, Any]], *, tokens_per_step: float | None = None) -> list[dict[str, Any]]:
+    """Repair cumulative `progress/gpu_hours` and backfill `plateau/*` fits across merged/resumed runs."""
+    if not rows:
+        return rows
+
+    from kestrel.metrics.plateau import PlateauTracker
+
+    # 1) Make `progress/gpu_hours` monotonically cumulative if a resumed run reset wall-clock to 0
+    gpu_offset = 0.0
+    prev_raw_gpu: float | None = None
+    for row in rows:
+        if "progress/gpu_hours" in row and row["progress/gpu_hours"] is not None:
+            raw_g = float(row["progress/gpu_hours"])
+            if prev_raw_gpu is not None and raw_g < prev_raw_gpu - 1e-6:
+                gpu_offset += prev_raw_gpu
+            prev_raw_gpu = raw_g
+            row["progress/gpu_hours"] = raw_g + gpu_offset
+
+    # 2) Replay full (tokens_seen, val/loss) trajectory through PlateauTracker to backfill missing fits
+    tracker = PlateauTracker()
+    for row in rows:
+        if "val/loss" not in row or row["val/loss"] is None:
+            continue
+        step = int(row["step"])
+        toks = row.get("progress/tokens_seen")
+        if toks is None and tokens_per_step is not None and step > 0:
+            toks = float(step) * tokens_per_step
+        if toks is None or float(toks) <= 0:
+            toks = float(max(step, 1)) * 131_072.0
+        est = tracker.update(step, float(toks), float(row["val/loss"]))
+        for k, v in est.items():
+            # Always fill missing plateau metrics (e.g., step 500 after a step-400 resume)
+            if k not in row or row[k] is None or not math.isfinite(float(row[k])):
+                row[k] = float(v)
+    return rows
+
+
 def load_experiment_runs(
     *,
     tracking_uri: str | None = None,
     dagshub_repo: str | None = None,
     experiment_name: str = DEFAULT_EXPERIMENT_NAME,
     local_experiments_dir: str | Path = "experiments",
-    metric_keys: tuple[str, ...] = (
-        "val/loss",
-        "train/lm",
-        "capacity/erank",
-        "plateau/alpha",
-        "perf/tokens_per_sec",
-    ),
+    metric_keys: tuple[str, ...] = DEFAULT_COMPARISON_METRICS,
     include_unfinished: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], str]:
     """Load run summaries and step-wise metric histories, checking remote DagsHub/MLflow FIRST.
 
     By default (`include_unfinished=False`), returns only `FINISHED` runs so crashed or stale
-    `RUNNING`/`FAILED` runs do not clutter comparison tables or plots. Falls back to local
-    `experiments/runs/*/history.csv` when remote MLflow is unavailable or empty.
+    `RUNNING`/`FAILED` runs do not clutter comparison tables or plots. Automatically repairs
+    cumulative GPU-hours and backfills `plateau/*` power-law fits across resumed/merged runs.
+    Falls back to local `experiments/runs/*/history.csv` when remote MLflow is unavailable or empty.
     Returns `(summary_rows, histories_by_run_name, source_label)`.
     """
     remote_uri = _resolve_remote_read_uri(tracking_uri=tracking_uri, dagshub_repo=dagshub_repo)
@@ -632,10 +691,33 @@ def load_experiment_runs(
                             row = by_step.setdefault(int(pt.step), {"step": int(pt.step)})
                             row[key] = float(pt.value)
 
-                    if by_step:
-                        histories[run_name] = [by_step[s] for s in sorted(by_step)]
+                    ordered_rows = [by_step[s] for s in sorted(by_step)] if by_step else []
+                    ordered_rows = _backfill_run_history(ordered_rows)
+                    if ordered_rows:
+                        histories[run_name] = ordered_rows
 
-                    val_pts = [r["val/loss"] for r in histories.get(run_name, []) if "val/loss" in r]
+                    def _last(key: str) -> float | None:
+                        for r in reversed(ordered_rows):
+                            if key in r and r[key] is not None and math.isfinite(float(r[key])):
+                                return float(r[key])
+                        val = run.data.metrics.get(key)
+                        return float(val) if val is not None else None
+
+                    def _int_param(key: str) -> int | None:
+                        raw_v = run.data.params.get(key)
+                        try:
+                            return int(float(raw_v)) if raw_v not in (None, "", "null") else None
+                        except (TypeError, ValueError):
+                            return None
+
+                    val_pts = [r["val/loss"] for r in ordered_rows if "val/loss" in r]
+                    tp_pts = [r["perf/tokens_per_sec"] for r in ordered_rows if "perf/tokens_per_sec" in r]
+                    hidden_size = _int_param("model.hidden_size")
+                    erank_val = _last("capacity/erank")
+                    erank_ratio = _last("capacity/erank_ratio")
+                    if erank_ratio is None and erank_val is not None and hidden_size:
+                        erank_ratio = erank_val / float(hidden_size)
+
                     summary_rows.append(
                         {
                             "run_name": run_name,
@@ -643,10 +725,28 @@ def load_experiment_runs(
                             "blueprint": run.data.tags.get("blueprint", ""),
                             "track": run.data.tags.get("track", ""),
                             "status": status,
-                            "best_val_loss": min(val_pts) if val_pts else run.data.metrics.get("val/loss"),
-                            "erank": run.data.metrics.get("capacity/erank"),
-                            "alpha": run.data.metrics.get("plateau/alpha"),
-                            "tok_per_sec": run.data.metrics.get("perf/tokens_per_sec"),
+                            "total_params": _int_param("params.total"),
+                            "active_params": _int_param("params.active"),
+                            "hidden_size": hidden_size,
+                            "num_layers": _int_param("model.num_hidden_layers"),
+                            "num_kv_heads": _int_param("model.num_key_value_heads"),
+                            "head_dim": _int_param("model.head_dim"),
+                            "best_val_loss": min(val_pts) if val_pts else _last("val/loss"),
+                            "final_val_loss": _last("val/loss"),
+                            "final_val_ppl": _last("val/ppl"),
+                            "val_loss_common": _last("val/loss_common"),
+                            "val_loss_tail": _last("val/loss_tail"),
+                            "long_context_gain": _last("val/long_context_gain"),
+                            "erank": erank_val,
+                            "erank_ratio": erank_ratio,
+                            "moe_entropy": _last("capacity/moe_routing_entropy_norm"),
+                            "alpha": _last("plateau/alpha"),
+                            "l_inf": _last("plateau/l_inf"),
+                            "delta_per_2x": _last("plateau/delta_per_2x_tokens"),
+                            "mean_tok_per_sec": (sum(tp_pts) / len(tp_pts)) if tp_pts else _last("perf/tokens_per_sec"),
+                            "tok_per_sec": _last("perf/tokens_per_sec"),
+                            "gpu_hours": _last("progress/gpu_hours"),
+                            "tokens_seen": _last("progress/tokens_seen"),
                             "hf_repo_id": run.data.tags.get("hf_hub.repo_id", run.data.params.get("model.hf_repo_id", "")),
                         }
                     )

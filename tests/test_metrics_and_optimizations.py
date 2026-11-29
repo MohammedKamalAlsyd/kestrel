@@ -278,3 +278,19 @@ def test_mlflow_resume_merge_and_remote_first_loader(tmp_path: Path) -> None:
     assert summary[0]["hf_repo_id"] == "MohammedKamal23/kestrel-350m-hybrid-gdn"
     steps = [r["step"] for r in histories[summary[0]["run_name"]]]
     assert steps == [100, 200, 500]
+
+    # 4) Verify backfill restores missing step-500 plateau/alpha & monotonic gpu_hours after a step-400 resume
+    from kestrel.tracking.mlflow_tracker import _backfill_run_history
+
+    resumed_rows = [
+        {"step": 100, "val/loss": 6.45, "progress/tokens_seen": 13.1e6, "progress/gpu_hours": 2.7},
+        {"step": 200, "val/loss": 5.36, "progress/tokens_seen": 26.2e6, "progress/gpu_hours": 5.4},
+        {"step": 300, "val/loss": 4.71, "progress/tokens_seen": 39.3e6, "progress/gpu_hours": 8.1},
+        {"step": 400, "val/loss": 4.37, "progress/tokens_seen": 52.4e6, "progress/gpu_hours": 10.8, "plateau/alpha": 0.383},
+        # Step 500 logged after resume -> gpu_hours reset to 2.7 and plateau/alpha missing!
+        {"step": 500, "val/loss": 4.20, "progress/tokens_seen": 65.5e6, "progress/gpu_hours": 2.7},
+    ]
+    fixed = _backfill_run_history(resumed_rows)
+    assert fixed[-1]["progress/gpu_hours"] == pytest.approx(13.5)
+    assert "plateau/alpha" in fixed[-1] and fixed[-1]["plateau/alpha"] > 0.0
+    assert "plateau/l_inf" in fixed[-1] and "plateau/delta_per_2x_tokens" in fixed[-1]
