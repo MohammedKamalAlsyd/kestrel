@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from kestrel.models.ffn.dense import SwiGLUFFN
@@ -90,8 +91,14 @@ class MoESwiGLUFFN(nn.Module):
         routed_out = torch.zeros_like(flat_x)
         counts_list = counts.long().tolist()
         offset = 0
+        zero_touch: torch.Tensor | None = None
         for expert_id, count in enumerate(counts_list):
             if count == 0:
+                if self.training:
+                    # Keep unrouted experts in the autograd graph with exact 0.0 gradient
+                    # so DDP allreduce buckets never deadlock when an expert gets 0 tokens on one rank.
+                    t = sum(p.reshape(-1)[0] for p in self.experts[expert_id].parameters()) * 0.0
+                    zero_touch = t if zero_touch is None else (zero_touch + t)
                 continue
             next_offset = offset + count
             expert_out = self.experts[expert_id](sorted_x[offset:next_offset])
@@ -101,13 +108,17 @@ class MoESwiGLUFFN(nn.Module):
         out = routed_out.reshape(bsz, seq_len, dim)
         if self.shared_expert is not None:
             out = out + self.shared_expert(x)
+        if zero_touch is not None:
+            out = out + zero_touch.to(out.dtype)
         return out, aux_loss
 
     @torch.no_grad()
     def update_moe_biases(self) -> None:
-        """Adjust `expert_bias` via ALF-LB based on accumulated routing counts."""
+        """Adjust `expert_bias` via ALF-LB based on globally accumulated routing counts."""
         if int(self._load_steps.item()) == 0:
             return
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(self._load_accum, op=dist.ReduceOp.SUM)
         avg_load = self._load_accum.mean()
         delta = torch.sign(avg_load - self._load_accum) * self.alf_lb_bias_update_rate
         self.expert_bias.add_(delta)

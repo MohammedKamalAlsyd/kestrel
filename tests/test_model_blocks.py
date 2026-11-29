@@ -90,9 +90,18 @@ def test_ffn_and_moe_alf_lb() -> None:
 
     moe = MoESwiGLUFFN(32, 16, num_routed_experts=4, num_experts_per_tok=2, shared_expert_intermediate_size=32)
     moe.train()
+    # Force expert 0 to receive 0 tokens and verify every parameter still gets a finite grad (prevents DDP hang)
+    with torch.no_grad():
+        moe.expert_bias[0] = -1e6
     out, aux_loss = moe(x)
     assert out.shape == x.shape
     assert aux_loss.ndim == 0
+    out.sum().backward()
+    for name, param in moe.named_parameters():
+        assert param.grad is not None, f"Missing grad for {name} (would deadlock DDP)"
+        assert torch.isfinite(param.grad).all(), f"Non-finite grad for {name}"
+    for param in moe.experts[0].parameters():
+        assert param.grad.abs().max().item() == 0.0
     moe.update_moe_biases()
     assert "bias_std" in moe.get_aux_metrics()
     assert "moe_swiglu" in FFN_REGISTRY
