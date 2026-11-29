@@ -40,10 +40,6 @@ def audit_layer_gradients(model: nn.Module) -> dict[str, object]:
         low = name.lower()
         if "embed" in low or "lm_head" in low:
             group = "embed_head"
-        elif "mtp" in low:
-            group = "mtp"
-        elif "mhc" in low:
-            group = "mhc"
         elif "router" in low or "experts" in low:
             group = "moe"
         elif "norm" in low:

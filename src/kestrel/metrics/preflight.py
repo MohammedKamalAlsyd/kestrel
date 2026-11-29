@@ -114,12 +114,10 @@ def check_single_batch_overfit(
     for step in range(1, steps + 1):
         for opt in optimizers.values():
             opt.zero_grad(set_to_none=True)
-        out = model(x, document_ids=docs, mtp_labels=y, use_cache=False)
+        out = model(x, document_ids=docs, use_cache=False)
         loss = F.cross_entropy(out.logits.float().reshape(-1, vocab), y.reshape(-1))
         if out.aux_loss is not None:
             loss = loss + out.aux_loss
-        if out.mtp_loss is not None:
-            loss = loss + 0.3 * out.mtp_loss
         loss.backward()
 
         if step == steps:
@@ -162,7 +160,7 @@ def check_amp_fp16_parity(raw_cfg: dict[str, Any], device: torch.device, steps: 
             for opt in optimizers.values():
                 opt.zero_grad(set_to_none=True)
             with rt.autocast():
-                out = model(x, mtp_labels=y, use_cache=False)
+                out = model(x, use_cache=False)
                 loss = F.cross_entropy(out.logits.float().reshape(-1, out.logits.size(-1)), y.reshape(-1))
             max_logit = max(max_logit, float(out.logits.detach().abs().max().item()))
             (rt.scaler.scale(loss) if rt.scaler else loss).backward()

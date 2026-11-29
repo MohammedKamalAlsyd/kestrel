@@ -1,4 +1,4 @@
-"""Hugging Face `PretrainedConfig` for all four Kestrel architectures."""
+"""Hugging Face `PretrainedConfig` for all three Kestrel architectures."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from transformers import PretrainedConfig
 
 
 class KestrelConfig(PretrainedConfig):
-    """Unified configuration covering Dense, Hybrid GDN, MoE-16, and Diff-mHC-ReLU2 Kestrel models."""
+    """Unified configuration covering Dense, Hybrid GDN, and MoE-16 Kestrel models."""
 
     model_type = "kestrel"
 
@@ -25,12 +25,11 @@ class KestrelConfig(PretrainedConfig):
         pad_token_id: int = 50_256,
         # Attention & sequence mixer
         mixer_type: str = "attention",  # "attention" | "gated_deltanet_hybrid"
-        attention_type: str = "gqa",  # "gqa" | "differential_gqa"
+        attention_type: str = "gqa",
         num_attention_heads: int = 15,
         num_key_value_heads: int = 3,
         head_dim: int = 64,
         attention_bias: bool = False,
-        diff_attn_lambda_init: float = 0.8,
         # Track B: Gated DeltaNet hybrid parameters
         hybrid_attn_every_n_layers: int = 4,
         deltanet_num_heads: int = 8,
@@ -49,12 +48,10 @@ class KestrelConfig(PretrainedConfig):
         norm_type: str = "peri_rmsnorm",  # "peri_rmsnorm" | "rmsnorm"
         qk_norm: bool = True,
         rms_norm_eps: float = 1e-6,
-        residual_type: str = "standard",  # "standard" | "value_residual" | "mhc"
+        residual_type: str = "standard",  # "standard" | "value_residual"
         value_residual_gating: str = "satformer",  # "satformer" | "resformer"
-        mhc_num_streams: int = 4,
-        mhc_sinkhorn_iters: int = 10,
         # Feed-forward & Track C MoE
-        ffn_type: str = "swiglu",  # "swiglu" | "relu2" | "moe_swiglu"
+        ffn_type: str = "swiglu",  # "swiglu" | "moe_swiglu"
         intermediate_size: int = 2688,
         ffn_bias: bool = False,
         num_routed_experts: int = 16,
@@ -66,8 +63,7 @@ class KestrelConfig(PretrainedConfig):
         load_balancing: str = "aux_loss_free",
         alf_lb_bias_update_rate: float = 1e-3,
         seq_aux_loss_alpha: float = 1e-4,
-        # Multi-Token Prediction & initialization
-        mtp_num_predict_tokens: int = 1,
+        # Initialization & caching
         initializer_range: float = 0.02,
         residual_init_scale: bool = True,
         use_cache: bool = True,
@@ -88,7 +84,6 @@ class KestrelConfig(PretrainedConfig):
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
         self.attention_bias = attention_bias
-        self.diff_attn_lambda_init = diff_attn_lambda_init
 
         self.hybrid_attn_every_n_layers = hybrid_attn_every_n_layers
         self.deltanet_num_heads = deltanet_num_heads
@@ -109,8 +104,6 @@ class KestrelConfig(PretrainedConfig):
         self.rms_norm_eps = rms_norm_eps
         self.residual_type = residual_type
         self.value_residual_gating = value_residual_gating
-        self.mhc_num_streams = mhc_num_streams
-        self.mhc_sinkhorn_iters = mhc_sinkhorn_iters
 
         self.ffn_type = ffn_type
         self.intermediate_size = intermediate_size
@@ -125,7 +118,6 @@ class KestrelConfig(PretrainedConfig):
         self.alf_lb_bias_update_rate = alf_lb_bias_update_rate
         self.seq_aux_loss_alpha = seq_aux_loss_alpha
 
-        self.mtp_num_predict_tokens = mtp_num_predict_tokens
         self.initializer_range = initializer_range
         self.residual_init_scale = residual_init_scale
         self.use_cache = use_cache

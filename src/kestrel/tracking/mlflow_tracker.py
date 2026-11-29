@@ -594,11 +594,13 @@ def load_experiment_runs(
         "plateau/alpha",
         "perf/tokens_per_sec",
     ),
-    include_failed: bool = False,
+    include_unfinished: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], str]:
     """Load run summaries and step-wise metric histories, checking remote DagsHub/MLflow FIRST.
 
-    Falls back to local `experiments/runs/*/history.csv` when remote MLflow is unavailable or empty.
+    By default (`include_unfinished=False`), returns only `FINISHED` runs so crashed or stale
+    `RUNNING`/`FAILED` runs do not clutter comparison tables or plots. Falls back to local
+    `experiments/runs/*/history.csv` when remote MLflow is unavailable or empty.
     Returns `(summary_rows, histories_by_run_name, source_label)`.
     """
     remote_uri = _resolve_remote_read_uri(tracking_uri=tracking_uri, dagshub_repo=dagshub_repo)
@@ -615,7 +617,7 @@ def load_experiment_runs(
 
                 for run in runs:
                     status = str(run.info.status)
-                    if not include_failed and status in ("FAILED", "KILLED"):
+                    if not include_unfinished and status != "FINISHED":
                         continue
                     if not run.data.metrics:
                         continue

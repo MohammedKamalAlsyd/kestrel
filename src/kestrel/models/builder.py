@@ -16,7 +16,6 @@ BLUEPRINT_CONFIGS: dict[str, str] = {
     "dense": "configs/model/kestrel_350m_dense.json",
     "hybrid_gdn": "configs/model/kestrel_350m_hybrid_gdn.json",
     "moe16": "configs/model/kestrel_700m_moe16.json",
-    "diff_mhc_relu2": "configs/model/kestrel_350m_diff_mhc_relu2.json",
 }
 
 
@@ -31,7 +30,7 @@ def register_kestrel_models() -> None:
 
 
 class KestrelModelBuilder:
-    """Clean factory for building any of the 4 Kestrel architectures from JSON, dict, or blueprint."""
+    """Clean factory for building any of the 3 Kestrel architectures from JSON, dict, or blueprint."""
 
     @staticmethod
     def build(
@@ -64,7 +63,7 @@ class KestrelModelBuilder:
         *,
         repo_root: str | Path | None = None,
     ) -> tuple[KestrelForCausalLM, dict[str, Any]]:
-        """Build one of the 4 registered Kestrel blueprints (`dense`, `hybrid_gdn`, `moe16`, `diff_mhc_relu2`)."""
+        """Build one of the 3 registered Kestrel blueprints (`dense`, `hybrid_gdn`, `moe16`)."""
         key = name.strip().lower()
         if key not in BLUEPRINT_CONFIGS:
             raise KeyError(f"Unknown blueprint '{name}'. Choose from: {sorted(BLUEPRINT_CONFIGS)}")

@@ -14,12 +14,10 @@ from transformers import GenerationMixin, PreTrainedModel
 from kestrel.models.blocks import KestrelDecoderLayer
 from kestrel.models.cache import KVCache
 from kestrel.models.ffn import MoESwiGLUFFN
-from kestrel.models.heads import MultiTokenPredictionHead
 from kestrel.models.kestrel.configuration_kestrel import KestrelConfig
 from kestrel.models.masking import create_causal_mask
 from kestrel.models.norms import RMSNorm
 from kestrel.models.outputs import KestrelCausalLMOutput
-from kestrel.models.residuals import ManifoldHyperConnection
 from kestrel.models.rope import RotaryEmbedding
 
 
@@ -62,13 +60,11 @@ class KestrelModel(KestrelPreTrainedModel):
     def __init__(self, config: KestrelConfig) -> None:
         super().__init__(config)
         self.config = config
-        self.use_mhc = config.residual_type == "mhc"
         self.gradient_checkpointing = False
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        rope_dim = config.head_dim // 2 if config.attention_type == "differential_gqa" else config.head_dim
         self.rotary_emb = RotaryEmbedding(
-            dim=rope_dim,
+            dim=config.head_dim,
             theta=config.rope_theta,
             max_seq_len=config.max_position_embeddings,
         )
@@ -114,9 +110,6 @@ class KestrelModel(KestrelPreTrainedModel):
         )
         cos, sin = self.rotary_emb(seq_len, device=device, dtype=compute_dtype, position_ids=position_ids)
 
-        if self.use_mhc:
-            hidden_states = ManifoldHyperConnection.expand(hidden_states, self.config.mhc_num_streams)
-
         # Precompute shared attention masks ONCE per microbatch in compute_dtype for fused SDPA
         shared_masks: dict[int | None, torch.Tensor | None] = {}
         use_shared_masks = past_key_values is None
@@ -124,7 +117,7 @@ class KestrelModel(KestrelPreTrainedModel):
             unique_windows = {
                 layer.sliding_window
                 for layer in self.layers
-                if layer.mixer_kind in ("gqa", "differential_gqa")
+                if layer.mixer_kind == "gqa"
             }
             for win in unique_windows:
                 shared_masks[win] = create_causal_mask(
@@ -186,16 +179,13 @@ class KestrelModel(KestrelPreTrainedModel):
             if layer_aux is not None:
                 aux_losses.append(layer_aux)
 
-        if self.use_mhc:
-            hidden_states = ManifoldHyperConnection.collapse(hidden_states)
-
         hidden_states = self.norm(hidden_states)
         total_aux = sum(aux_losses) if aux_losses else None
         return hidden_states, (past_key_values if use_cache else None), total_aux
 
 
 class KestrelForCausalLM(KestrelPreTrainedModel, GenerationMixin):
-    """Causal LM wrapper with tied LM head, optional MTP training head, and active-param stats."""
+    """Causal LM wrapper with tied LM head and active-param stats."""
 
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
@@ -203,16 +193,6 @@ class KestrelForCausalLM(KestrelPreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = KestrelModel(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        self.mtp_head = (
-            MultiTokenPredictionHead(
-                config.hidden_size,
-                num_predict_tokens=config.mtp_num_predict_tokens,
-                intermediate_size=config.intermediate_size,
-                rms_norm_eps=config.rms_norm_eps,
-            )
-            if config.mtp_num_predict_tokens > 1
-            else None
-        )
 
         self.post_init()
         self.tie_weights()
@@ -229,14 +209,10 @@ class KestrelForCausalLM(KestrelPreTrainedModel, GenerationMixin):
     def set_output_embeddings(self, new_embeddings: nn.Linear) -> None:
         self.lm_head = new_embeddings
 
-    def count_active_parameters(self, *, include_mtp: bool = False) -> int:
+    def count_active_parameters(self) -> int:
         """Count unique active parameters per forward token (accounting for MoE top-k routing)."""
         routed_ids: set[int] = set()
-        mtp_ids: set[int] = set()
         active_routed = 0
-
-        if self.mtp_head is not None and not include_mtp:
-            mtp_ids.update(id(p) for p in self.mtp_head.parameters())
 
         for mod in self.modules():
             if isinstance(mod, MoESwiGLUFFN):
@@ -250,7 +226,7 @@ class KestrelForCausalLM(KestrelPreTrainedModel, GenerationMixin):
         dense_active = 0
         for p in self.parameters():
             pid = id(p)
-            if pid in seen or pid in routed_ids or pid in mtp_ids:
+            if pid in seen or pid in routed_ids:
                 continue
             seen.add(pid)
             dense_active += p.numel()
@@ -282,7 +258,6 @@ class KestrelForCausalLM(KestrelPreTrainedModel, GenerationMixin):
         past_key_values: KVCache | None = None,
         document_ids: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
-        mtp_labels: torch.Tensor | None = None,
         use_cache: bool | None = None,
         compute_logits: bool = True,
         **kwargs: Any,
@@ -311,32 +286,11 @@ class KestrelForCausalLM(KestrelPreTrainedModel, GenerationMixin):
                 ignore_index=-100,
             )
 
-        # Multi-Token Prediction auxiliary loss (training only; zero inference cost)
-        mtp_loss: torch.Tensor | None = None
-        if self.training and self.mtp_head is not None:
-            if mtp_labels is not None:
-                mtp_loss = self.mtp_head(
-                    hidden_states,
-                    mtp_labels,
-                    embed_tokens=self.model.embed_tokens,
-                    lm_head=self.lm_head,
-                    document_ids=document_ids,
-                )
-            elif labels is not None and labels.shape[1] > 1:
-                mtp_loss = self.mtp_head(
-                    hidden_states[:, :-1, :],
-                    labels[:, 1:],
-                    embed_tokens=self.model.embed_tokens,
-                    lm_head=self.lm_head,
-                    document_ids=document_ids[:, :-1] if document_ids is not None else None,
-                )
-
         return KestrelCausalLMOutput(
             loss=loss,
             logits=logits,
             past_key_values=cache_out,
             aux_loss=aux_loss,
-            mtp_loss=mtp_loss,
             last_hidden_state=hidden_states,
         )
 
@@ -349,7 +303,7 @@ class KestrelForCausalLM(KestrelPreTrainedModel, GenerationMixin):
         temperature: float = 0.0,
         eos_token_id: int | None = None,
     ) -> torch.Tensor:
-        """Fast KV-cached autoregressive generation loop supporting all 4 Kestrel tracks."""
+        """Fast KV-cached autoregressive generation loop supporting all 3 Kestrel tracks."""
         was_training = self.training
         self.eval()
         eos = self.config.eos_token_id if eos_token_id is None else eos_token_id

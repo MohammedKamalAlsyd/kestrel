@@ -9,13 +9,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class SquaredReLU(nn.Module):
-    """Squared ReLU activation: `relu(x) ** 2` (high natural sparsity for wide FFNs)."""
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.relu(x).square()
-
-
 class NewGELU(nn.Module):
     """Tanh-approximated GELU used in GPT-2 / classic Transformer FFNs."""
 
@@ -30,8 +23,6 @@ ACT2FN: dict[str, Callable[[], nn.Module]] = {
     "gelu_new": NewGELU,
     "gelu_tanh": NewGELU,
     "relu": nn.ReLU,
-    "relu2": SquaredReLU,
-    "squared_relu": SquaredReLU,
     "sigmoid": nn.Sigmoid,
     "tanh": nn.Tanh,
 }
@@ -48,6 +39,5 @@ def get_activation(name: str) -> nn.Module:
 __all__ = [
     "ACT2FN",
     "NewGELU",
-    "SquaredReLU",
     "get_activation",
 ]

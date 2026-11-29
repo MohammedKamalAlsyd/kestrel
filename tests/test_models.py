@@ -1,4 +1,4 @@
-"""End-to-end tests for all 4 Kestrel architectures, builder, HF Auto classes, KV cache, and train.py integration."""
+"""End-to-end tests for all 3 Kestrel architectures, builder, HF Auto classes, KV cache, and train.py integration."""
 
 from __future__ import annotations
 
@@ -56,11 +56,11 @@ def _make_tiny_from_blueprint(blueprint: str) -> KestrelForCausalLM:
     return model
 
 
-@pytest.mark.parametrize("blueprint", ["dense", "hybrid_gdn", "moe16", "diff_mhc_relu2"])
-def test_all_four_architectures_train_step_and_kv_cache(blueprint: str) -> None:
+@pytest.mark.parametrize("blueprint", ["dense", "hybrid_gdn", "moe16"])
+def test_all_three_architectures_train_step_and_kv_cache(blueprint: str) -> None:
     model = _make_tiny_from_blueprint(blueprint)
     model.train()
-    cfg = TrainConfig(optimizer_type="muon_adamw", z_loss_weight=1e-4, aux_loss_weight=1.0, mtp_loss_weight=0.3)
+    cfg = TrainConfig(optimizer_type="muon_adamw", z_loss_weight=1e-4, aux_loss_weight=1.0)
 
     x = torch.randint(0, 128, (2, 10))
     y = torch.randint(0, 128, (2, 10))
@@ -73,8 +73,6 @@ def test_all_four_architectures_train_step_and_kv_cache(blueprint: str) -> None:
     assert "lm" in stats and "z_loss" in stats
     if blueprint == "moe16":
         assert "aux_loss" in stats
-    if blueprint == "diff_mhc_relu2":
-        assert "mtp_loss" in stats
 
     loss.backward()
     for opt in optimizers.values():
@@ -189,12 +187,11 @@ def test_checkpoint_auto_resume_prune_and_published_cleanup(tmp_path: Path) -> N
 
 
 def test_full_configs_build_and_parameter_counts() -> None:
-    """Instantiate all 4 production JSON configs on meta device to check exact param counts fast."""
+    """Instantiate all 3 production JSON configs on meta device to check exact param counts fast."""
     expected_ranges = {
         "dense": (340e6, 355e6, 340e6, 355e6),
         "hybrid_gdn": (400e6, 415e6, 400e6, 415e6),
         "moe16": (675e6, 695e6, 215e6, 230e6),
-        "diff_mhc_relu2": (340e6, 365e6, 340e6, 360e6),
     }
     for name, (min_tot, max_tot, min_act, max_act) in expected_ranges.items():
         with torch.device("meta"):

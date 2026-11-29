@@ -39,6 +39,5 @@
   "alf_lb_bias_update_rate": 0.001,
   "seq_aux_loss_alpha": 0.0001,
   "ffn_bias": false,
-  "mtp_num_predict_tokens": 1,
   "initializer_range": 0.02
 }

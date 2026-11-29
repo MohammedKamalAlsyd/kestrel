@@ -18,5 +18,4 @@ class KestrelCausalLMOutput(ModelOutput):
     logits: torch.Tensor | None = None
     past_key_values: KVCache | None = None
     aux_loss: torch.Tensor | None = None
-    mtp_loss: torch.Tensor | None = None
     last_hidden_state: torch.Tensor | None = None

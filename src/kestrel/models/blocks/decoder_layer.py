@@ -7,22 +7,20 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from kestrel.models.attention import DifferentialGQA, GatedDeltaNet, GroupedQueryAttention
+from kestrel.models.attention import GatedDeltaNet, GroupedQueryAttention
 from kestrel.models.cache import KVCache
-from kestrel.models.ffn import MoESwiGLUFFN, ReLU2FFN, SwiGLUFFN
+from kestrel.models.ffn import MoESwiGLUFFN, SwiGLUFFN
 from kestrel.models.norms import RMSNorm
-from kestrel.models.residuals import ManifoldHyperConnection
 
 
 class KestrelDecoderLayer(nn.Module):
-    """Single Kestrel layer supporting Tracks A (Dense), B (Hybrid GDN), C (MoE), and Frontier (Diff+mHC)."""
+    """Single Kestrel layer supporting Tracks A (Dense), B (Hybrid GDN), and C (MoE)."""
 
     def __init__(self, config: Any, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
         self.use_peri_norm = getattr(config, "norm_type", "peri_rmsnorm") == "peri_rmsnorm"
-        self.use_mhc = getattr(config, "residual_type", "standard") == "mhc"
 
         eps = float(getattr(config, "rms_norm_eps", 1e-6))
         self.pre_attn_norm = RMSNorm(config.hidden_size, eps=eps)
@@ -37,16 +35,6 @@ class KestrelDecoderLayer(nn.Module):
         # Feed-forward selection
         self.is_moe = getattr(config, "ffn_type", "swiglu") == "moe_swiglu"
         self.ffn = self._build_ffn(config)
-
-        # Residual connection wrapper (mHC 4-stream or standard residual)
-        if self.use_mhc:
-            streams = int(getattr(config, "mhc_num_streams", 4))
-            iters = int(getattr(config, "mhc_sinkhorn_iters", 10))
-            self.mhc_attn = ManifoldHyperConnection(num_streams=streams, sinkhorn_iters=iters)
-            self.mhc_ffn = ManifoldHyperConnection(num_streams=streams, sinkhorn_iters=iters)
-        else:
-            self.mhc_attn = None
-            self.mhc_ffn = None
 
     @staticmethod
     def _build_mixer(config: Any, layer_idx: int) -> tuple[str, nn.Module]:
@@ -105,25 +93,6 @@ class KestrelDecoderLayer(nn.Module):
             layer_swa = None
             layer_rope = True
 
-        attn_type = getattr(config, "attention_type", "gqa")
-        if attn_type == "differential_gqa":
-            return (
-                "differential_gqa",
-                DifferentialGQA(
-                    config.hidden_size,
-                    config.num_attention_heads,
-                    config.num_key_value_heads,
-                    config.head_dim,
-                    bias=bool(getattr(config, "attention_bias", False)),
-                    qk_norm=bool(getattr(config, "qk_norm", True)),
-                    rms_norm_eps=eps,
-                    diff_attn_lambda_init=float(getattr(config, "diff_attn_lambda_init", 0.8)),
-                    sliding_window=layer_swa,
-                    use_rope=layer_rope,
-                    layer_idx=layer_idx,
-                ),
-            )
-
         val_gating = (
             getattr(config, "value_residual_gating", None)
             if getattr(config, "residual_type", "standard") == "value_residual"
@@ -163,8 +132,6 @@ class KestrelDecoderLayer(nn.Module):
                 alf_lb_bias_update_rate=float(getattr(config, "alf_lb_bias_update_rate", 1e-3)),
                 seq_aux_loss_alpha=float(getattr(config, "seq_aux_loss_alpha", 1e-4)),
             )
-        if ffn_type == "relu2":
-            return ReLU2FFN(config.hidden_size, int(config.intermediate_size), bias=bias)
         return SwiGLUFFN(config.hidden_size, int(config.intermediate_size), bias=bias)
 
     def _run_mixer(
@@ -194,17 +161,6 @@ class KestrelDecoderLayer(nn.Module):
                 **mask_kwargs,
             )
             return self.post_attn_norm(out), v_raw
-        if self.mixer_kind == "differential_gqa":
-            out = self.mixer(
-                normed,
-                cos=cos,
-                sin=sin,
-                document_ids=document_ids,
-                attention_mask=attention_mask,
-                kv_cache=kv_cache,
-                **mask_kwargs,
-            )
-            return self.post_attn_norm(out), None
         out = self.mixer(normed, document_ids=document_ids, kv_cache=kv_cache)
         return self.post_attn_norm(out), None
 
@@ -229,43 +185,20 @@ class KestrelDecoderLayer(nn.Module):
         kv_cache: KVCache | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Return `(hidden_states, v_raw_or_None, aux_loss_or_None)`."""
-        v_raw: torch.Tensor | None = None
-        aux_loss: torch.Tensor | None = None
+        attn_out, v_raw = self._run_mixer(
+            hidden_states,
+            cos=cos,
+            sin=sin,
+            v_first=v_first,
+            document_ids=document_ids,
+            attention_mask=attention_mask,
+            precomputed_mask=precomputed_mask,
+            has_precomputed_mask=has_precomputed_mask,
+            kv_cache=kv_cache,
+        )
+        hidden_states = hidden_states + attn_out
 
-        if self.use_mhc:
-            assert self.mhc_attn is not None and self.mhc_ffn is not None
-            x_in = self.mhc_attn.pre_aggregate(hidden_states)
-            attn_out, v_raw = self._run_mixer(
-                x_in,
-                cos=cos,
-                sin=sin,
-                v_first=v_first,
-                document_ids=document_ids,
-                attention_mask=attention_mask,
-                precomputed_mask=precomputed_mask,
-                has_precomputed_mask=has_precomputed_mask,
-                kv_cache=kv_cache,
-            )
-            hidden_states = self.mhc_attn.post_update(hidden_states, attn_out)
-
-            f_in = self.mhc_ffn.pre_aggregate(hidden_states)
-            ffn_out, aux_loss = self._run_ffn(f_in)
-            hidden_states = self.mhc_ffn.post_update(hidden_states, ffn_out)
-        else:
-            attn_out, v_raw = self._run_mixer(
-                hidden_states,
-                cos=cos,
-                sin=sin,
-                v_first=v_first,
-                document_ids=document_ids,
-                attention_mask=attention_mask,
-                precomputed_mask=precomputed_mask,
-                has_precomputed_mask=has_precomputed_mask,
-                kv_cache=kv_cache,
-            )
-            hidden_states = hidden_states + attn_out
-
-            ffn_out, aux_loss = self._run_ffn(hidden_states)
-            hidden_states = hidden_states + ffn_out
+        ffn_out, aux_loss = self._run_ffn(hidden_states)
+        hidden_states = hidden_states + ffn_out
 
         return hidden_states, v_raw, aux_loss

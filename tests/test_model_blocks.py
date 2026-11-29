@@ -7,23 +7,22 @@ import torch
 from kestrel.models.activations import ACT2FN, get_activation
 from kestrel.models.attention import (
     ATTENTION_REGISTRY,
-    DifferentialGQA,
     GatedDeltaNet,
     GroupedQueryAttention,
 )
 from kestrel.models.cache import KVCache
-from kestrel.models.ffn import FFN_REGISTRY, MoESwiGLUFFN, ReLU2FFN, SwiGLUFFN
+from kestrel.models.ffn import FFN_REGISTRY, MoESwiGLUFFN, SwiGLUFFN
 from kestrel.models.masking import create_causal_mask
 from kestrel.models.norms import RMSNorm
-from kestrel.models.residuals import ManifoldHyperConnection, ValueResidualGate, sinkhorn_knopp
+from kestrel.models.residuals import ValueResidualGate
 from kestrel.models.rope import RotaryEmbedding
 
 
 def test_activations_and_norms() -> None:
     x = torch.tensor([-2.0, 0.0, 3.0])
-    relu2 = get_activation("relu2")
-    assert torch.allclose(relu2(x), torch.tensor([0.0, 0.0, 9.0]))
-    assert "silu" in ACT2FN and "relu2" in ACT2FN
+    silu = get_activation("silu")
+    assert torch.allclose(silu(x), torch.nn.functional.silu(x))
+    assert "silu" in ACT2FN and "gelu" in ACT2FN
 
     norm = RMSNorm(16)
     h = torch.randn(2, 5, 16)
@@ -67,14 +66,8 @@ def test_gqa_rope_value_residual_and_kv_cache() -> None:
     assert v_prefill.shape == (2, 2, 4, 16)
 
 
-def test_differential_gqa_and_gated_deltanet() -> None:
-    rope_half = RotaryEmbedding(dim=8)
-    diff = DifferentialGQA(64, 4, 2, 16, sliding_window=4, layer_idx=0)
+def test_gated_deltanet() -> None:
     x = torch.randn(2, 6, 64)
-    cos, sin = rope_half(6, device=x.device, dtype=x.dtype)
-    out_diff = diff(x, cos=cos, sin=sin)
-    assert out_diff.shape == x.shape
-
     gdn = GatedDeltaNet(64, num_heads=4, head_dim=16, conv_kernel=4, layer_idx=1)
     cache = KVCache()
     out_gdn = gdn(x, document_ids=torch.tensor([[0, 0, 0, 1, 1, 1], [0, 0, 0, 0, 0, 0]]), kv_cache=cache)
@@ -86,7 +79,6 @@ def test_differential_gqa_and_gated_deltanet() -> None:
 def test_ffn_and_moe_alf_lb() -> None:
     x = torch.randn(2, 5, 32)
     assert SwiGLUFFN(32, 64)(x).shape == x.shape
-    assert ReLU2FFN(32, 128)(x).shape == x.shape
 
     moe = MoESwiGLUFFN(32, 16, num_routed_experts=4, num_experts_per_tok=2, shared_expert_intermediate_size=32)
     moe.train()
@@ -107,18 +99,8 @@ def test_ffn_and_moe_alf_lb() -> None:
     assert "moe_swiglu" in FFN_REGISTRY
 
 
-def test_residuals_mhc_and_value_gate() -> None:
-    mhc = ManifoldHyperConnection(num_streams=4, sinkhorn_iters=10)
-    mat = mhc.mixing_matrix()
-    assert torch.allclose(mat.sum(dim=-1), torch.ones(4), atol=1e-4)
-    assert torch.allclose(mat.sum(dim=-2), torch.ones(4), atol=1e-4)
-
+def test_value_residual_gate() -> None:
     x = torch.randn(2, 5, 16)
-    h = ManifoldHyperConnection.expand(x, 4)
-    h2 = mhc(h, lambda t: t * 0.5)
-    assert h2.shape == (2, 5, 4, 16)
-    assert ManifoldHyperConnection.collapse(h2).shape == x.shape
-
     gate = ValueResidualGate(num_kv_heads=2, hidden_size=16, mode="resformer")
     v = torch.randn(2, 2, 5, 8)
     assert gate(v, v * 0.5, x).shape == v.shape

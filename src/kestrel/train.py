@@ -265,7 +265,7 @@ def compute_unified_loss(
     document_ids: torch.Tensor,
     cfg: TrainConfig,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """One forward pass -> LM loss + z-loss + optional aux (MoE) and MTP losses.
+    """One forward pass -> LM loss + z-loss + optional MoE aux loss.
 
     Uses chunked `lm_head` + CE + z-loss on `KestrelForCausalLM` when `cfg.loss_chunk_size > 0`
     and keeps stats as detached GPU tensors so zero GPU->CPU syncs happen per microbatch.
@@ -278,7 +278,6 @@ def compute_unified_loss(
         out = model(
             input_ids,
             document_ids=document_ids,
-            mtp_labels=labels,
             use_cache=False,
             compute_logits=(not use_chunked),
         )
@@ -310,11 +309,10 @@ def compute_unified_loss(
     if z_loss is not None and cfg.z_loss_weight > 0:
         total = total + cfg.z_loss_weight * z_loss
         stats["z_loss"] = z_loss.detach()
-    for name, weight in (("aux_loss", cfg.aux_loss_weight), ("mtp_loss", cfg.mtp_loss_weight)):
-        extra = None if isinstance(out, torch.Tensor) else _field(out, name)
-        if extra is not None and weight > 0:
-            total = total + weight * extra
-            stats[name] = extra.detach()
+    extra_aux = None if isinstance(out, torch.Tensor) else _field(out, "aux_loss")
+    if extra_aux is not None and cfg.aux_loss_weight > 0:
+        total = total + cfg.aux_loss_weight * extra_aux
+        stats["aux_loss"] = extra_aux.detach()
     return total, stats
 
 

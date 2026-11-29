@@ -144,7 +144,7 @@ def test_plateau_tracker_power_law_and_capacity_metrics() -> None:
     assert strat["val/long_context_gain"] > 0
 
 
-@pytest.mark.parametrize("blueprint", ["dense", "hybrid_gdn", "moe16", "diff_mhc_relu2"])
+@pytest.mark.parametrize("blueprint", ["dense", "hybrid_gdn", "moe16"])
 def test_preflight_causal_doc_leakage_and_report(blueprint: str, tmp_path: Path) -> None:
     cfg_path = REPO_ROOT / BLUEPRINT_CONFIGS[blueprint]
     report = run_preflight_check(
@@ -177,13 +177,16 @@ def test_prefetch_batches_and_capacity_hooks() -> None:
             "num_attention_heads": 4,
             "num_key_value_heads": 2,
             "head_dim": 8,
-            "ffn_type": "relu2",
-            "intermediate_size": 64,
+            "ffn_type": "moe_swiglu",
+            "num_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "expert_intermediate_size": 32,
+            "shared_expert_intermediate_size": 32,
         }
     )
     x = torch.randint(0, 128, (2, 16))
     cap = measure_model_capacity(model, x, torch.zeros_like(x), contextlib.nullcontext)
-    assert "capacity/erank" in cap and "capacity/dead_relu2_frac" in cap
+    assert "capacity/erank" in cap and "capacity/moe_routing_entropy_norm" in cap
 
     opts = build_optimizers(model, TrainConfig(optimizer_type="adamw"))
     mon = GradientHealthMonitor(model, opts, straightness_window=2)
@@ -214,6 +217,7 @@ def test_mlflow_resume_merge_and_remote_first_loader(tmp_path: Path) -> None:
         run_name="20261128_154942_Kestrel-350M-Hybrid-GDN-H1_track_b_hybrid",
         blueprint="Kestrel-350M-Hybrid-GDN-H1",
         track="track_b_hybrid",
+        storage_dir=str(tmp_path / "mlflow"),
         export_github_snapshot=False,
     )
     with KestrelMLflowTracker(tcfg1) as tr1:
@@ -228,6 +232,7 @@ def test_mlflow_resume_merge_and_remote_first_loader(tmp_path: Path) -> None:
         resume_run_id=run1_id,
         blueprint="Kestrel-350M-Hybrid-GDN-H1",
         track="track_b_hybrid",
+        storage_dir=str(tmp_path / "mlflow"),
         export_github_snapshot=False,
     )
     with KestrelMLflowTracker(tcfg_resume) as tr_res:
@@ -244,6 +249,7 @@ def test_mlflow_resume_merge_and_remote_first_loader(tmp_path: Path) -> None:
         blueprint="Kestrel-350M-Hybrid-GDN-H1",
         track="track_b_hybrid",
         tags={"hf_hub.repo_id": "MohammedKamal23/kestrel-350m-hybrid-gdn"},
+        storage_dir=str(tmp_path / "mlflow"),
         export_github_snapshot=False,
     )
     with KestrelMLflowTracker(tcfg2) as tr2:

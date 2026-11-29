@@ -1,6 +1,6 @@
 # Kestrel Candidate Architectures & Evaluation Protocol
 
-All four candidate architectures share GPT-2's padded vocabulary (`V = 50,304`, Tensor Core multiple of 64), **tied embeddings** (leaving 86%–90% of parameters in core reasoning layers), **Peri-RMSNorm + QK-Norm**, and train through the exact same unified loop ([`src/kestrel/train.py`](../src/kestrel/train.py)) using **Muon + AdamW**, **WSD** scheduling, and **output z-loss (`1e-4`)**.
+All three candidate architectures share GPT-2's padded vocabulary (`V = 50,304`, Tensor Core multiple of 64), **tied embeddings** (leaving 86%–90% of parameters in core reasoning layers), **Peri-RMSNorm + QK-Norm**, and train through the exact same unified loop ([`src/kestrel/train.py`](../src/kestrel/train.py)) using **Muon + AdamW**, **WSD** scheduling, and **output z-loss (`1e-4`)**.
 
 ---
 
@@ -34,20 +34,7 @@ All four candidate architectures share GPT-2's padded vocabulary (`V = 50,304`, 
 
 ---
 
-## 4. Candidate 4 (Research Addition): `Kestrel-350M-Diff-mHC-ReLU2`
-
-* **Config:** [`configs/model/kestrel_350m_diff_mhc_relu2.json`](../configs/model/kestrel_350m_diff_mhc_relu2.json)
-* **Design:** 100% pure-PyTorch/FlashAttention frontier dense challenger iso-parameter to Track A (`31L × 960d`, `~346.8M` params) combining:
-  * **Differential GQA** (ICLR 2025 Oral): subtracts a $\lambda$-weighted noise attention map from the primary map, shrinking BOS attention sinks from `~25%` to `<5%`.
-  * **4-Stream Manifold-Constrained Hyper-Connections (`mHC`)** (DeepSeek-V4): expands the narrow `960d` residual stream to `4 × 960` with Sinkhorn-Knopp doubly-stochastic mixing (`||M|| ≤ 1`).
-  * **Wide $4d$ ReLU² FFN (`3840`)**: drops the 3rd gating projection for a 43% wider hidden layer and `~85–90%` natural sparsity.
-  * **Multi-Token Prediction (`t+2` MTP head)**: sharpens representation planning during pretraining and is discarded at inference (0 extra inference params).
-
-![Candidate 4: Kestrel-350M-Diff-mHC-ReLU2](images/arch_4_kestrel_350m_diff_mhc_relu2.png)
-
----
-
-## 5. How Evaluation Works (Two Strictly Separated Stages)
+## 4. How Evaluation Works (Two Strictly Separated Stages)
 
 ### A. During Pretraining — Test-Set-Blind Validation (`train.py`)
 * Every `eval_interval` steps, `_evaluate()` scores the model on a **fixed, deterministic set of held-out `Nemotron-ClimbMix` validation batches** (`val_eval_batches`, separate random seed offset `10_000`) and logs `val/loss` and `val/ppl` (`exp(val_loss)`) against both `progress/tokens_seen` (iso-token) and `progress/gpu_hours` (iso-compute).
@@ -65,4 +52,4 @@ All four candidate architectures share GPT-2's padded vocabulary (`V = 50,304`, 
    * **Language Modeling Perplexity (`WikiText-103`, stride 512):** Slides a causal window over raw test articles and measures exact token-level perplexity $\text{PPL} = \exp\left(-\frac{1}{N}\sum \log P(x_t \mid x_{<t})\right)$ (GPT-2 XL baseline: **`17.48`**). Because Kestrel uses GPT-2 BPE, perplexity is **100% apples-to-apples** with GPT-2 XL.
    * **Last-Word Prediction (`LAMBADA`):** Evaluates both perplexity and exact greedy accuracy on the final target word of narrative passages (GPT-2 XL baseline: **`8.63 PPL` / `63.24% acc`**).
    * **Multiple-Choice Log-Likelihood (`HellaSwag`, `PIQA`, `WinoGrande`, `ARC-Easy`, `ARC-Challenge`):** Computes $\sum \log P(\text{choice}_k \mid \text{context})$ for each candidate option and picks the highest-scoring choice—reporting both raw accuracy (`acc`) and length-normalized accuracy (`acc_norm`, dividing by byte length so shorter options aren't unfairly favored; GPT-2 XL HellaSwag baseline: **`50.9%`**).
-3. **Evaluating Kestrel Checkpoints:** Pull any candidate straight from Hugging Face Hub (`pretrained=MohammedKamalAlsyd/kestrel-350m-dense,trust_remote_code=True`) on the exact same `lm_eval` command and log the final 7-benchmark scores back to the matching DagsHub MLflow run!
+3. **Evaluating Kestrel Checkpoints:** Pull any candidate straight from Hugging Face Hub (`pretrained=MohammedKamal23/kestrel-350m-dense,trust_remote_code=True`) on the exact same `lm_eval` command and log the final 7-benchmark scores back to the matching DagsHub MLflow run!

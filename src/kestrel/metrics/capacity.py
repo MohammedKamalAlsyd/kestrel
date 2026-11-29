@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kestrel.models.ffn import MoESwiGLUFFN, ReLU2FFN
+from kestrel.models.ffn import MoESwiGLUFFN
 from kestrel.utils.train.checkpoint import unwrap_model
 
 
@@ -80,19 +80,13 @@ def measure_model_capacity(
     document_ids: torch.Tensor | None,
     autocast_ctx: Any,
 ) -> dict[str, float]:
-    """Measure hidden effective rank, ReLU^2 dead-neuron fraction, and MoE routing entropy on 1 batch."""
+    """Measure hidden effective rank and MoE routing entropy on 1 batch."""
     raw = unwrap_model(model)
     was_training = raw.training
     raw.eval()
 
-    relu2_active_counts: list[torch.Tensor] = []
     moe_entropies: list[float] = []
     handles: list[Any] = []
-
-    def _relu2_hook(_mod: nn.Module, _inp: Any, out: torch.Tensor) -> None:
-        # Track fraction of hidden units that fired at least once across the batch
-        fired = (out.detach() > 0).reshape(-1, out.shape[-1]).any(dim=0)
-        relu2_active_counts.append(fired.float())
 
     def _moe_hook(mod: MoESwiGLUFFN, inp: tuple[torch.Tensor, ...], _out: Any) -> None:
         x = inp[0].detach().reshape(-1, inp[0].shape[-1])
@@ -106,9 +100,7 @@ def measure_model_capacity(
         moe_entropies.append(entropy / max_ent)
 
     for mod in raw.modules():
-        if isinstance(mod, ReLU2FFN):
-            handles.append(mod.act.register_forward_hook(_relu2_hook))
-        elif isinstance(mod, MoESwiGLUFFN):
+        if isinstance(mod, MoESwiGLUFFN):
             handles.append(mod.register_forward_hook(_moe_hook))
 
     metrics: dict[str, float] = {}
@@ -123,9 +115,6 @@ def measure_model_capacity(
             erank, erank_ratio = effective_rank(hidden)
             metrics["capacity/erank"] = erank
             metrics["capacity/erank_ratio"] = erank_ratio
-        if relu2_active_counts:
-            dead_frac = 1.0 - float(torch.cat(relu2_active_counts).mean().item())
-            metrics["capacity/dead_relu2_frac"] = dead_frac
         if moe_entropies:
             metrics["capacity/moe_routing_entropy_norm"] = sum(moe_entropies) / len(moe_entropies)
     finally:

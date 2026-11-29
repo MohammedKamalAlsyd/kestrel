@@ -31,6 +31,5 @@
   "ffn_type": "swiglu",
   "intermediate_size": 2688,
   "ffn_bias": false,
-  "mtp_num_predict_tokens": 1,
   "initializer_range": 0.02
 }

@@ -52,7 +52,6 @@ class TrainConfig:
     # Auxiliary losses, precision & speed ("auto" picks bf16 on Ampere+, fp16 on T4, fp32 on CPU)
     z_loss_weight: float = 1e-4
     aux_loss_weight: float = 1.0  # MoE balance term returned by the model (if any)
-    mtp_loss_weight: float = 0.3  # Multi-token-prediction term returned by the model (if any)
     precision: str = "auto"  # "auto" | "bf16" | "fp16" | "fp32"
     gradient_checkpointing: bool = False
     compile_model: bool = False  # Enable torch.compile() on Linux/Kaggle for kernel fusion

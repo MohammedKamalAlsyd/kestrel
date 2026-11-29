@@ -28,7 +28,6 @@
   "min_lr_ratio": 0.1,
   "z_loss_weight": 0.0001,
   "aux_loss_weight": 1.0,
-  "mtp_loss_weight": 0.3,
   "precision": "fp16",
   "log_interval": 25,
   "eval_interval": 250,
